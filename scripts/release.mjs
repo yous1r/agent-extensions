@@ -16,6 +16,7 @@ import {
   detectSourceCommit,
   extractGitHubSlug,
   loadCatalogMetadata,
+  parsePluginTag,
   pluginTag,
   readPluginPackageJson,
   validateCatalogIndex,
@@ -35,7 +36,7 @@ const USAGE = `用法：
   node scripts/release.mjs pack [--plugins all|<id1,id2>] [--out <dir>] [--repository owner/repo] [--base-url <url>] [--source-commit <sha>]
   node scripts/release.mjs verify [--dir <dir>]
   node scripts/release.mjs serve [--plugins all|<id1,id2>] [--port 4173] [--host 127.0.0.1] [--out <dir>]
-  node scripts/release.mjs prepare --plugins all|<id1,id2> [--source-ref <sha>] [--repository owner/repo]
+  node scripts/release.mjs prepare (--plugins all|<id1,id2> | --tag <id>-v<version>) [--source-ref <sha>] [--repository owner/repo]
   node scripts/release.mjs upload --dir <dir> --releases <json> [--repository owner/repo]
   node scripts/release.mjs finalize --releases <json> [--repository owner/repo] [--skip-catalog]
   node scripts/release.mjs publish-catalog [--repository owner/repo] [--catalog-tag catalog]`;
@@ -89,6 +90,17 @@ export function selectPlugins(root, spec) {
     throw new Error(`未知插件 id：${missing.join(', ')}（可选：${all.map(m => m.id).join(', ')}）`);
   }
   return wanted.map(id => byId.get(id));
+}
+
+export function resolvePluginFromTag(root, rawTag) {
+  const { id, version, tag } = parsePluginTag(rawTag);
+  const [manifest] = selectPlugins(root, id);
+  if (manifest.version !== version) {
+    throw new Error(
+      `标签 ${tag} 的版本号 (${version}) 与 ${id}/manifest.json 中的版本号 (${manifest.version}) 不一致，拒绝发布。`,
+    );
+  }
+  return manifest;
 }
 
 export function planReleases({
@@ -494,9 +506,9 @@ function resolveCommitOnMain(root, sourceRef) {
   return sha;
 }
 
-async function prepareGitHubReleases({ root, pluginsSpec, sourceRef, repository }) {
+async function prepareGitHubReleases({ root, pluginsSpec, tag, sourceRef, repository }) {
   const { token, slug, repoUrl } = requireGitHubEnv(root, repository);
-  const selected = selectPlugins(root, pluginsSpec);
+  const selected = tag ? [resolvePluginFromTag(root, tag)] : selectPlugins(root, pluginsSpec);
   const sourceCommit = resolveCommitOnMain(root, sourceRef);
   const existingReleases = await listAllReleases(token, slug);
   const byTag = new Map(existingReleases.map(r => [r.tag_name, r]));
@@ -776,10 +788,11 @@ async function main() {
     }
 
     case 'prepare': {
-      if (!flags.plugins) throw new Error('prepare 需要 --plugins 参数');
+      if (!flags.plugins && !flags.tag) throw new Error('prepare 需要 --plugins 或 --tag 参数');
       const result = await prepareGitHubReleases({
         root,
         pluginsSpec: flags.plugins,
+        tag: typeof flags.tag === 'string' ? flags.tag : undefined,
         sourceRef: flags['source-ref'],
         repository: flags.repository,
       });

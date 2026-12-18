@@ -15,12 +15,14 @@ import {
   aggregateCatalog,
   buildReleaseManifest,
   loadCatalogMetadata,
+  parsePluginTag,
   validateCatalogIndex,
   validateCatalogMetadata,
 } from '../scripts/metadata.mjs';
 import {
   packSelectedPlugins,
   planReleases,
+  resolvePluginFromTag,
   startLocalPreviewServer,
   verifyReleaseDir,
 } from '../scripts/release.mjs';
@@ -60,6 +62,29 @@ test('SemVer 校验与版本比较遵循规范', () => {
   const versions = ['1.0.0-beta.2', '1.0.0', '0.9.10', '1.0.0-alpha.1', '1.0.0-beta.11', '2.0.0'];
   versions.sort(compareSemver);
   assert.deepEqual(versions, ['0.9.10', '1.0.0-alpha.1', '1.0.0-beta.2', '1.0.0-beta.11', '1.0.0', '2.0.0']);
+});
+
+test('发布标签解析与 manifest 版本强一致校验', () => {
+  assert.deepEqual(parsePluginTag('session-todos-v0.1.0'), {
+    id: 'session-todos',
+    version: '0.1.0',
+    tag: 'session-todos-v0.1.0',
+  });
+  assert.deepEqual(parsePluginTag('my-v2-plugin-v1.2.3-beta.1'), {
+    id: 'my-v2-plugin',
+    version: '1.2.3-beta.1',
+    tag: 'my-v2-plugin-v1.2.3-beta.1',
+  });
+  for (const bad of ['v0.1.0', 'catalog', 'session-todos-0.1.0', 'session-todos-v1.0', 'Bad-v0.1.0']) {
+    assert.throws(() => parsePluginTag(bad), /发布标签|无效插件 id/);
+  }
+
+  const currentVersion = readPlugin(root, 'session-todos').version;
+  const resolved = resolvePluginFromTag(root, `session-todos-v${currentVersion}`);
+  assert.equal(resolved.id, 'session-todos');
+  assert.equal(resolved.version, currentVersion);
+  assert.throws(() => resolvePluginFromTag(root, 'session-todos-v9.9.9'), /不一致/);
+  assert.throws(() => resolvePluginFromTag(root, 'unknown-plugin-v0.1.0'), /未知插件/);
 });
 
 test('确定性打包排除测试与隐藏文件，两次打包 SHA-256 完全一致，且拒绝符号链接', t => {

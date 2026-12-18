@@ -1,6 +1,9 @@
 name: Publish GitHub plugins
 
 on:
+  push:
+    tags:
+      - '*-v*'
   workflow_dispatch:
     inputs:
       plugins:
@@ -30,7 +33,7 @@ concurrency:
 
 jobs:
   dry-run:
-    if: github.ref == 'refs/heads/main' && inputs.mode == 'dry-run'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'dry-run'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -42,7 +45,9 @@ jobs:
         with:
           node-version: '24'
       - name: Require a reviewed main-history source
-        run: git merge-base --is-ancestor HEAD origin/main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
       - name: Validate repository and run tests
         run: npm run check
       - name: Plan, pack and verify selected plugins (dry-run)
@@ -54,7 +59,7 @@ jobs:
           node scripts/release.mjs verify --dir dist/dry-run | tee -a "$GITHUB_STEP_SUMMARY"
 
   rebuild-catalog:
-    if: github.ref == 'refs/heads/main' && inputs.mode == 'rebuild-catalog'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'rebuild-catalog'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -73,7 +78,9 @@ jobs:
           node scripts/release.mjs publish-catalog | tee -a "$GITHUB_STEP_SUMMARY"
 
   prepare:
-    if: github.ref == 'refs/heads/main' && inputs.mode == 'publish'
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'publish')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -87,33 +94,44 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: 0
-      # 使用当前 main 上的发布脚本重试旧提交，不移动已有不可变标签。
+      # 使用 main 上最新发布工具执行发布或重试旧提交，不移动已有不可变标签。
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
           path: .release-tools
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Require a reviewed main-history source
-        run: git merge-base --is-ancestor HEAD origin/main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
       - name: Validate repository before creating immutable tags and draft releases
         run: npm run check
       - name: Prepare immutable tags and draft releases
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.ref_name }}
           PLUGINS: ${{ inputs.plugins }}
         run: |
           SOURCE_SHA="$(git rev-parse HEAD)"
-          node .release-tools/scripts/release.mjs prepare \
-            --root "$PWD" \
-            --plugins "$PLUGINS" \
-            --source-ref "$SOURCE_SHA"
+          if [ "$EVENT_NAME" = "push" ]; then
+            node .release-tools/scripts/release.mjs prepare \
+              --root "$PWD" \
+              --tag "$TAG_NAME" \
+              --source-ref "$SOURCE_SHA"
+          else
+            node .release-tools/scripts/release.mjs prepare \
+              --root "$PWD" \
+              --plugins "$PLUGINS" \
+              --source-ref "$SOURCE_SHA"
+          fi
 
   pack:
     needs: prepare
-    if: inputs.mode == 'publish'
+    if: github.event_name == 'push' || inputs.mode == 'publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -125,7 +143,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
           path: .release-tools
       - uses: actions/setup-node@v4
         with:
@@ -150,13 +168,15 @@ jobs:
 
   finalize:
     needs: [prepare, pack]
-    if: inputs.mode == 'publish'
+    if: github.event_name == 'push' || inputs.mode == 'publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

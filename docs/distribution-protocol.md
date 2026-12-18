@@ -174,9 +174,14 @@ https://github.com/<owner>/<repo>/releases/download/catalog/plugins.json
 工作流文件：`.github/workflows/release-plugins.yml`（**Publish GitHub plugins**）。
 
 ### 触发方式
-在 GitHub Actions 页面或通过 `gh` CLI 在 `main` 分支手动触发：
+支持 **Git SSH 推送插件标签**（推荐，按需单插件触发）或 **GitHub Actions 手动 `workflow_dispatch`**（支持批量与 `dry-run`）：
 
 ```sh
+# 方式 A：通过 Git SSH 推单个插件 tag（自动校验 tag 位于 main 历史且版本与 manifest.json 一致）
+git tag session-todos-v0.1.0
+git push origin session-todos-v0.1.0
+
+# 方式 B：在 GitHub Actions 页面或通过 gh CLI 手动触发
 # 仅发布单个插件
 gh workflow run release-plugins.yml --ref main -f plugins=session-todos
 

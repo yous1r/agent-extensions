@@ -71,7 +71,7 @@ npm run plugin -- link hello-panel
 
 本仓库**不提交构建产物，也不提前将未发布的插件链接写入线上目录**。发布通过 GitHub Actions 工作流 **Publish GitHub plugins**（`.github/workflows/release-plugins.yml`）按需触发：
 
-- 支持选择 `all` 或逗号分隔的插件名（如 `session-todos`），仅打包、测试并发布选中的插件版本；
+- 支持**直接通过 Git 推送插件标签**（如 `git tag session-todos-v0.1.0 && git push origin session-todos-v0.1.0`）按需发布单个插件，也支持在 Actions 手动触发并选择 `all` 或逗号分隔的插件名；
 - 采用不可变标签（`<id>-v<version>`）与 Draft Release 三段式事务：校验与资产上传全部通过后才统一公开；
 - Release 正式公开后，CI 自动从仓库所有已正式发布的插件 Releases 聚合更新线上目录 `plugins.json`（托管在 `catalog` Release 资产中）。
 

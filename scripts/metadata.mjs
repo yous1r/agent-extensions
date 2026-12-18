@@ -204,6 +204,23 @@ export function pluginTag(id, version) {
   return `${id}-v${version}`;
 }
 
+export function parsePluginTag(tag) {
+  if (typeof tag !== 'string') {
+    throw new Error(`无效发布标签：${String(tag)}`);
+  }
+  const trimmed = tag.trim();
+  const match = /^([a-z0-9][a-z0-9-]{1,40})-v(.+)$/.exec(trimmed);
+  if (!match) {
+    throw new Error(`发布标签格式必须为 <plugin-id>-v<semver>（收到：${trimmed}）`);
+  }
+  const [, id, version] = match;
+  checkId(id);
+  if (!isValidSemver(version)) {
+    throw new Error(`发布标签中的版本号不是合法 SemVer：${trimmed}`);
+  }
+  return { id, version, tag: trimmed };
+}
+
 export function archiveFilename(id, version) {
   return `${id}-${version}.tar.gz`;
 }
