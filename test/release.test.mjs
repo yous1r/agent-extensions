@@ -216,7 +216,7 @@ test('按需单插件 plan、pack 与 verify 完整闭环，并拦截被篡改�
   });
   assert.equal(plan.plugins.length, 1);
   assert.equal(plan.plugins[0].id, 'session-todos');
-  assert.equal(plan.plugins[0].tag, 'session-todos-v1.0.0');
+  assert.equal(plan.plugins[0].tag, `session-todos-v${readPlugin(root, 'session-todos').version}`);
   assert.throws(() => planReleases({ root, pluginsSpec: 'not-exist' }), /未知插件/);
 
   const packed = packSelectedPlugins({

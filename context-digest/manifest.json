@@ -2,7 +2,7 @@
   "id": "context-digest",
   "kind": "service",
   "apiVersion": 1,
-  "version": "1.0.0",
+  "version": "0.1.0",
   "name": "上下文摘要",
   "entry": "index.mjs",
   "permissions": ["session", "fs:read"],
