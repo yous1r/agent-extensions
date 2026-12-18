@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "id": "workbench-official",
+    "name": "Workbench 官方插件源",
+    "description": "Workbench 官方维护的插件集合",
+    "repository": ""
+  },
+  "plugins": {
+    "context-digest": {
+      "name": "上下文摘要",
+      "nameEn": "Context Digest",
+      "description": "在对话轮次结束后自动压缩历史上下文，折叠旧工具输出并保留原文归档与摘要索引。",
+      "descriptionEn": "Automatically compacts conversation history after each turn, folding old tool outputs while preserving raw archives and summary indexes.",
+      "tags": ["compaction", "context", "memory", "service"],
+      "license": "MIT"
+    },
+    "session-todos": {
+      "name": "会话待办事项",
+      "nameEn": "Session Todos",
+      "description": "为 Pi 提供 todo_write 工具、会话强绑定待办持久化、防遗忘上下文注入与输入框上方折叠进度卡片。",
+      "descriptionEn": "Session-bound TODO checklist for Pi with todo_write tool, per-turn anti-amnesia injection, and collapsible chat overlay.",
+      "tags": ["todo", "session", "overlay", "agent"],
+      "license": "MIT"
+    }
+  }
+}

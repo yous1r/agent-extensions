@@ -1,0 +1,169 @@
+name: Publish GitHub plugins
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugins:
+        description: 'all，或逗号分隔的插件 ID（例如 session-todos,context-digest）'
+        type: string
+        default: all
+        required: true
+      mode:
+        description: 'publish（发布选中插件并更新目录）/ dry-run（仅校验与打包）/ rebuild-catalog（仅按已发布 Release 重建目录）'
+        type: choice
+        default: publish
+        options:
+          - publish
+          - dry-run
+          - rebuild-catalog
+      source_ref:
+        description: '可选：指定 main 历史上的具体 commit SHA，用于重试未完成发布'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-github-plugins
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'dry-run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Require a reviewed main-history source
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Validate repository and run tests
+        run: npm run check
+      - name: Plan, pack and verify selected plugins (dry-run)
+        env:
+          PLUGINS: ${{ inputs.plugins }}
+        run: |
+          node scripts/release.mjs plan --plugins "$PLUGINS" | tee -a "$GITHUB_STEP_SUMMARY"
+          node scripts/release.mjs pack --plugins "$PLUGINS" --out dist/dry-run
+          node scripts/release.mjs verify --dir dist/dry-run | tee -a "$GITHUB_STEP_SUMMARY"
+
+  rebuild-catalog:
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'rebuild-catalog'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Validate catalog metadata
+        run: npm run validate
+      - name: Rebuild online catalog strictly from published Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release.mjs publish-catalog | tee -a "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      source_ref: ${{ steps.prepare.outputs.source_ref }}
+      package_releases: ${{ steps.prepare.outputs.package_releases }}
+      plugins_csv: ${{ steps.prepare.outputs.plugins_csv }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 0
+      # 使用当前 main 上的发布脚本重试旧提交，不移动已有不可变标签。
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Require a reviewed main-history source
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Validate repository before creating immutable tags and draft releases
+        run: npm run check
+      - name: Prepare immutable tags and draft releases
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGINS: ${{ inputs.plugins }}
+        run: |
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          node .release-tools/scripts/release.mjs prepare \
+            --root "$PWD" \
+            --plugins "$PLUGINS" \
+            --source-ref "$SOURCE_SHA"
+
+  pack:
+    needs: prepare
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Pack, verify and upload archives before discovery manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ needs.prepare.outputs.source_ref }}
+          PLUGINS_CSV: ${{ needs.prepare.outputs.plugins_csv }}
+          PACKAGE_RELEASES: ${{ needs.prepare.outputs.package_releases }}
+        run: |
+          node .release-tools/scripts/release.mjs pack \
+            --root "$PWD" \
+            --plugins "$PLUGINS_CSV" \
+            --out "$PWD/dist/releases" \
+            --source-commit "$SOURCE_REF"
+          node .release-tools/scripts/release.mjs verify --dir "$PWD/dist/releases"
+          node .release-tools/scripts/release.mjs upload \
+            --root "$PWD" \
+            --dir "$PWD/dist/releases" \
+            --releases "$PACKAGE_RELEASES"
+
+  finalize:
+    needs: [prepare, pack]
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Publish draft releases and update online catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RELEASES: ${{ needs.prepare.outputs.package_releases }}
+        run: |
+          node scripts/release.mjs finalize \
+            --releases "$PACKAGE_RELEASES" | tee -a "$GITHUB_STEP_SUMMARY"

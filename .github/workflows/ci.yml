@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Validate manifests, metadata and run all tests
+        run: npm run check
+      - name: Verify release plan, deterministic pack and safe unpack
+        run: |
+          npm run release:plan -- --plugins all --json
+          npm run release:pack -- --plugins all --out dist/ci-releases
+          npm run release:verify -- --dir dist/ci-releases

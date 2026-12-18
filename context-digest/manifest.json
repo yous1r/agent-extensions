@@ -1,0 +1,18 @@
+{
+  "id": "context-digest",
+  "kind": "service",
+  "apiVersion": 1,
+  "version": "1.0.0",
+  "name": "上下文摘要",
+  "entry": "index.mjs",
+  "permissions": ["session", "fs:read"],
+  "config": {
+    "schema": {
+      "thresholdPercent": 50,
+      "keepTurns": 10,
+      "summaryModel": "",
+      "maxRetries": 2,
+      "enabled": true
+    }
+  }
+}

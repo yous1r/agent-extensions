@@ -1,0 +1,12 @@
+{
+  "name": "workbench-plugin-session-todos",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Workbench plugin: session-bound TODO checklist with per-turn anti-amnesia injection and collapsible chat overlay",
+  "license": "MIT",
+  "keywords": ["workbench-plugin", "tool", "session-todos", "todo"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

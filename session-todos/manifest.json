@@ -1,0 +1,19 @@
+{
+  "id": "session-todos",
+  "kind": "tool",
+  "apiVersion": 1,
+  "version": "1.0.0",
+  "name": "会话待办事项",
+  "permissions": ["session"],
+  "contributes": {
+    "agentExtension": "extension.mjs",
+    "chatOverlays": [
+      {
+        "id": "session-todos-overlay",
+        "title": "会话待办",
+        "module": "overlay.js",
+        "position": "above-composer"
+      }
+    ]
+  }
+}

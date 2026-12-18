@@ -1,0 +1,12 @@
+{
+  "name": "workbench-plugin-context-digest",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "workbench service plugin: background context digest (compaction) with memory archive linkage",
+  "license": "MIT",
+  "keywords": ["workbench-plugin", "service", "context-digest", "compaction"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

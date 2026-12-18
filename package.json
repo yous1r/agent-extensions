@@ -1,0 +1,18 @@
+{
+  "name": "workbench-plugins",
+  "private": true,
+  "type": "module",
+  "description": "Workbench 本地插件仓库与开发工具",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "plugin": "node scripts/plugin.mjs",
+    "validate": "node scripts/plugin.mjs validate",
+    "test": "node --test \"test/*.test.mjs\" \"*/test/*.test.mjs\"",
+    "check": "npm run validate && npm test",
+    "check:host": "node --test test/workbench.integration.mjs",
+    "release:plan": "node scripts/release.mjs plan",
+    "release:pack": "node scripts/release.mjs pack",
+    "release:verify": "node scripts/release.mjs verify",
+    "release:serve": "node scripts/release.mjs serve"
+  }
+}
