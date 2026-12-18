@@ -94,11 +94,6 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: 0
-      # 使用 main 上最新发布工具执行发布或重试旧提交，不移动已有不可变标签。
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
-          path: .release-tools
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -108,6 +103,11 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
       - name: Validate repository before creating immutable tags and draft releases
         run: npm run check
+      # 使用 main 上最新发布工具执行发布或重试旧提交，不移动已有不可变标签。
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
+          path: .release-tools
       - name: Prepare immutable tags and draft releases
         id: prepare
         env:

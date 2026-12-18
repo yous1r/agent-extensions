@@ -97,6 +97,7 @@ export function catalog(root) {
   const plugins = [];
   const errors = [];
   for (const name of readdirSync(root).sort()) {
+    if (name.startsWith('.')) continue;
     const dir = join(root, name);
     if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
     if (!lstatSync(join(dir, 'manifest.json'), { throwIfNoEntry: false }) &&

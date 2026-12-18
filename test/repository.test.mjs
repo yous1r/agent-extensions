@@ -78,6 +78,14 @@ test('拒绝通过插件内部的目录链接指向外部入口', t => {
   assert.throws(() => catalog(repo), /插件目录内/);
 });
 
+test('扫描仓库时忽略以点开头的隐藏目录（如 .release-tools）', t => {
+  const { repo } = fixture(t);
+  createPlugin(repo, 'demo');
+  mkdirSync(join(repo, '.release-tools'));
+  writeFileSync(join(repo, '.release-tools', 'package.json'), '{"name":"tools"}');
+  assert.deepEqual(catalog(repo).map(p => p.id), ['demo']);
+});
+
 test('校验阻止覆盖内置面板和跨插件重复的面板或浮层', t => {
   const { repo } = fixture(t);
   function contribute(id, type, overlayId) {
