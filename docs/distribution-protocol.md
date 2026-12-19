@@ -186,14 +186,29 @@ https://github.com/<owner>/<repo>/releases/download/catalog/plugins.json
 工作流文件：`.github/workflows/release-plugins.yml`（**Publish GitHub plugins**）。
 
 ### 触发方式
-支持 **Git SSH 推送插件标签**（推荐，按需单插件触发）或 **GitHub Actions 手动 `workflow_dispatch`**（支持批量与 `dry-run`）：
+
+1. **推送到 `main`（推荐）**：工作流比较 `github.event.before` 与当前提交之间各插件 `manifest.json` 的版本号，仅对版本号变化（含新增插件）的插件自动执行打包与发布；若本次推送没有任何插件版本号变化，则跳过发布。升级并同步 `manifest.json` 与 `package.json` 版本号后直接推送 `main` 即可：
 
 ```sh
-# 方式 A：通过 Git SSH 推单个插件 tag（自动校验 tag 位于 main 历史且版本与 manifest.json 一致）
+# 方式 A：升级插件版本号后推送到 main，自动触发该插件发布
+git push origin main
+```
+
+   - `before` 为全零（首次推送）或强推导致旧提交不可达时，回退与 `HEAD^` 比较；根提交无基线则跳过发布。
+   - 也可用 `node scripts/release.mjs changed-plugins --base <sha> --head <sha>` 在本地预览哪些插件的版本号发生了变化。
+
+2. **推送插件标签**（兼容手动指定版本）：自动校验 tag 位于 `main` 历史且版本与 `manifest.json` 一致：
+
+```sh
+# 方式 B：通过 Git SSH 推单个插件 tag
 git tag session-todos-v0.1.0
 git push origin session-todos-v0.1.0
+```
 
-# 方式 B：在 GitHub Actions 页面或通过 gh CLI 手动触发
+3. **GitHub Actions 手动 `workflow_dispatch`**（支持批量、`dry-run` 与重建目录）：
+
+```sh
+# 方式 C：在 GitHub Actions 页面或通过 gh CLI 手动触发
 # 仅发布单个插件
 gh workflow run release-plugins.yml --ref main -f plugins=session-todos
 
@@ -210,7 +225,7 @@ gh workflow run release-plugins.yml --ref main -f plugins=session-todos -f sourc
 ### 三段式安全事务
 1. **`prepare`**：
    - 验证 `source_ref` 必须是 `origin/main` 的祖先提交（拒绝未合入分支）；
-   - 校验选中插件的清单、SemVer 版本号与 `catalog/metadata.json`；
+   - 校验选中插件的清单、SemVer 版本号与 `catalog/metadata.json`；推送 `main` 触发时仅选中版本号发生变化的插件，没有变化则以空计划跳过后续 `pack`/`finalize`；
    - 检查每个选中插件的 `<id>-v<version>` tag：若 tag 已存在，必须精确指向当前 `source_ref`（永不移动 tag）；若对应的正式 Release 已存在，标记为已发布并跳过重发，或报错提示升版本；
    - 创建缺失的 tag 与 **Draft Release**。
 2. **`pack`**：

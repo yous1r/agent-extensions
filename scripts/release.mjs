@@ -33,6 +33,7 @@ const RELEASE_MANIFEST_ASSET = 'workbench-plugin.json';
 
 const USAGE = `用法：
   node scripts/release.mjs plan [--plugins all|<id1,id2>] [--repository owner/repo] [--json]
+  node scripts/release.mjs changed-plugins [--base <sha>] [--head <sha>] [--json]
   node scripts/release.mjs pack [--plugins all|<id1,id2>] [--out <dir>] [--repository owner/repo] [--base-url <url>] [--source-commit <sha>]
   node scripts/release.mjs verify [--dir <dir>]
   node scripts/release.mjs serve [--plugins all|<id1,id2>] [--port 4173] [--host 127.0.0.1] [--out <dir>]
@@ -101,6 +102,66 @@ export function resolvePluginFromTag(root, rawTag) {
     );
   }
   return manifest;
+}
+
+function gitQuiet(root, args) {
+  try {
+    return execFileSync('git', args, {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return null;
+  }
+}
+
+function resolveCommitRef(root, ref) {
+  if (typeof ref !== 'string') return null;
+  const value = ref.trim();
+  if (!value || /^0+$/.test(value)) return null;
+  return gitQuiet(root, ['rev-parse', '--verify', '--quiet', `${value}^{commit}`])?.trim().toLowerCase() ?? null;
+}
+
+function pluginIdsAt(root, commit) {
+  const output = gitQuiet(root, ['ls-tree', '-r', '--name-only', commit]);
+  if (output === null) throw new Error(`无法读取提交 ${commit} 的目录树`);
+  const ids = new Set();
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^([^/]+)\/manifest\.json$/.exec(line.trim());
+    if (match) ids.add(match[1]);
+  }
+  return [...ids].sort();
+}
+
+function pluginVersionAt(root, commit, id) {
+  const raw = gitQuiet(root, ['show', `${commit}:${id}/manifest.json`]);
+  if (raw === null) return null;
+  let manifest;
+  try {
+    manifest = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`无法解析 ${id}/manifest.json（提交 ${commit}）：${error.message}`);
+  }
+  return typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+}
+
+// 对比 base..head 之间各插件 manifest.json 的版本号，仅返回版本号变化或新增的插件 ID。
+export function changedPlugins({ root = DEFAULT_ROOT, base, head = 'HEAD' } = {}) {
+  const headCommit = resolveCommitRef(root, head);
+  if (!headCommit) throw new Error(`无法解析 head 提交：${head}`);
+  let baseCommit = resolveCommitRef(root, base);
+  if (!baseCommit) {
+    // before 为全零（首次推送）、强推导致旧提交不可达或未提供 base 时，退回 head 的父提交。
+    baseCommit = resolveCommitRef(root, `${headCommit}^`);
+  }
+  if (!baseCommit) return [];
+  const changed = [];
+  for (const id of pluginIdsAt(root, headCommit)) {
+    const headVersion = pluginVersionAt(root, headCommit, id);
+    if (!headVersion) continue;
+    const baseVersion = pluginVersionAt(root, baseCommit, id);
+    if (baseVersion !== headVersion) changed.push(id);
+  }
+  return changed;
 }
 
 export function planReleases({
@@ -735,6 +796,20 @@ async function main() {
       for (const item of plan.plugins) {
         console.log(`- ${item.id}\t${item.version}\t${item.tag}\t${item.filename}`);
       }
+      return;
+    }
+
+    case 'changed-plugins': {
+      const ids = changedPlugins({
+        root,
+        base: typeof flags.base === 'string' ? flags.base : undefined,
+        head: typeof flags.head === 'string' ? flags.head : 'HEAD',
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(ids, null, 2));
+        return;
+      }
+      if (ids.length > 0) console.log(ids.join(','));
       return;
     }
 

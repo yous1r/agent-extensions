@@ -23,4 +23,4 @@ https://github.com/<owner>/<repo>/releases/download/catalog/plugins.json
 
 1. 使用 `npm run plugin -- create <id> [panel|service|tool]` 创建插件（会自动在 `catalog/metadata.json` 中补齐初始条目）。
 2. 完善 `catalog/metadata.json` 中的中英文描述和 `tags`，并运行 `npm run check` 验证一致性。
-3. 需要对外发布时，升级对应插件的 `manifest.json` 和 `package.json` 版本号并合入 `main`，再在 GitHub Actions 中运行 **Publish GitHub plugins** 按需选择该插件发布。
+3. 需要对外发布时，升级对应插件的 `manifest.json` 和 `package.json` 版本号并推送到 `main`；**Publish GitHub plugins** 工作流会自动检测版本号变化的插件并触发发布。也可在 GitHub Actions 中手动运行该工作流，或推送对应的 `<id>-v<version>` 标签。

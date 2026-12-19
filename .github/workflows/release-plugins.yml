@@ -2,6 +2,7 @@ name: Publish GitHub plugins
 
 on:
   push:
+    branches: [main]
     tags:
       - '*-v*'
   workflow_dispatch:
@@ -80,6 +81,7 @@ jobs:
   prepare:
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'publish')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -113,14 +115,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           TAG_NAME: ${{ github.ref_name }}
+          BASE_SHA: ${{ github.event.before }}
           PLUGINS: ${{ inputs.plugins }}
         run: |
           SOURCE_SHA="$(git rev-parse HEAD)"
-          if [ "$EVENT_NAME" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
             node .release-tools/scripts/release.mjs prepare \
               --root "$PWD" \
               --tag "$TAG_NAME" \
+              --source-ref "$SOURCE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            CHANGED="$(node .release-tools/scripts/release.mjs changed-plugins \
+              --root "$PWD" \
+              --base "$BASE_SHA" \
+              --head "$SOURCE_SHA")"
+            if [ -z "$CHANGED" ]; then
+              echo "未检测到插件版本号变更，跳过发布。"
+              {
+                echo "source_ref=$SOURCE_SHA"
+                echo "package_releases=[]"
+                echo "plugins_csv="
+              } >> "$GITHUB_OUTPUT"
+              {
+                echo "### 跳过发布"
+                echo ""
+                echo "本次推送到 \`main\` 未更新任何插件的 \`manifest.json\` 版本号。"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "检测到版本号变更的插件：$CHANGED"
+            node .release-tools/scripts/release.mjs prepare \
+              --root "$PWD" \
+              --plugins "$CHANGED" \
               --source-ref "$SOURCE_SHA"
           else
             node .release-tools/scripts/release.mjs prepare \
@@ -131,7 +159,9 @@ jobs:
 
   pack:
     needs: prepare
-    if: github.event_name == 'push' || inputs.mode == 'publish'
+    if: >-
+      needs.prepare.outputs.plugins_csv != '' &&
+      (github.event_name == 'push' || inputs.mode == 'publish')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -168,7 +198,9 @@ jobs:
 
   finalize:
     needs: [prepare, pack]
-    if: github.event_name == 'push' || inputs.mode == 'publish'
+    if: >-
+      needs.prepare.outputs.plugins_csv != '' &&
+      (github.event_name == 'push' || inputs.mode == 'publish')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

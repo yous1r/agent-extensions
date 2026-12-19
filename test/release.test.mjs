@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
@@ -20,6 +21,7 @@ import {
   validateCatalogMetadata,
 } from '../scripts/metadata.mjs';
 import {
+  changedPlugins,
   packSelectedPlugins,
   planReleases,
   resolvePluginFromTag,
@@ -85,6 +87,57 @@ test('发布标签解析与 manifest 版本强一致校验', () => {
   assert.equal(resolved.version, currentVersion);
   assert.throws(() => resolvePluginFromTag(root, 'session-todos-v9.9.9'), /不一致/);
   assert.throws(() => resolvePluginFromTag(root, 'unknown-plugin-v0.1.0'), /未知插件/);
+});
+
+test('changedPlugins 仅检测 manifest.json 版本号变化或新增的插件', t => {
+  const temp = mkdtempSync(join(tmpdir(), 'wb-changed-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, {
+    cwd: temp,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+  const writePlugin = (id, version) => {
+    mkdirSync(join(temp, id), { recursive: true });
+    writeFileSync(join(temp, id, 'manifest.json'), `${JSON.stringify({ id, version }, null, 2)}\n`);
+  };
+  const commit = message => {
+    git('add', '-A');
+    git('commit', '-q', '-m', message);
+    return git('rev-parse', 'HEAD').trim();
+  };
+
+  git('init', '-q');
+  writePlugin('alpha', '0.1.0');
+  writePlugin('beta', '0.1.0');
+  const first = commit('init');
+  assert.deepEqual(changedPlugins({ root: temp, base: '0'.repeat(40), head: first }), []);
+
+  writePlugin('alpha', '0.2.0');
+  writePlugin('gamma', '0.1.0');
+  const second = commit('bump alpha, add gamma');
+  assert.deepEqual(changedPlugins({ root: temp, base: first, head: second }), ['alpha', 'gamma']);
+  // before 为全零（首次推送）或不可达（强推）时回退到 head 的父提交。
+  assert.deepEqual(changedPlugins({ root: temp, base: '0'.repeat(40), head: second }), ['alpha', 'gamma']);
+  assert.deepEqual(changedPlugins({ root: temp, base: 'f'.repeat(40), head: second }), ['alpha', 'gamma']);
+
+  writeFileSync(join(temp, 'README.md'), 'docs\n');
+  const third = commit('docs only');
+  assert.deepEqual(changedPlugins({ root: temp, base: second, head: third }), []);
+
+  rmSync(join(temp, 'beta'), { recursive: true, force: true });
+  const fourth = commit('remove beta');
+  assert.deepEqual(changedPlugins({ root: temp, base: third, head: fourth }), []);
+
+  // 直接比较非相邻提交时仍按版本号差异判定。
+  assert.deepEqual(changedPlugins({ root: temp, base: first, head: fourth }), ['alpha', 'gamma']);
 });
 
 test('确定性打包排除测试与隐藏文件，两次打包 SHA-256 完全一致，且拒绝符号链接', t => {
