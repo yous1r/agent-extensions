@@ -76,8 +76,15 @@ https://github.com/<owner>/<repo>/releases/download/catalog/plugins.json
     "hasEntry": false,
     "hasAgentExtension": true,
     "panelCount": 0,
+    "jsPanelCount": 0,
+    "htmlPanelCount": 0,
     "chatOverlayCount": 1
   },
+  "compatibility": {
+    "workbench": ">=0.2.0",
+    "frontendApi": 2
+  },
+  "changelog": "适配宿主异步 scrubText 脱敏契约",
   "repository": "https://github.com/<owner>/<repo>",
   "tag": "session-todos-v1.0.0",
   "sourceCommit": "<40-char git sha>",
@@ -101,6 +108,11 @@ https://github.com/<owner>/<repo>/releases/download/catalog/plugins.json
 - `tag`：必须为 `<id>-v<version>`。
 - `sourceCommit`：40 位小写十六进制 Git commit SHA（本地离线打包测试允许 `"local"`）。
 - `archive.format`：必须为 `"tar.gz"`；`archive.sha256` 为 64 位小写十六进制。
+- **v1.1 向后兼容可选字段**（保持 `schemaVersion: 1`，缺省时旧宿主与旧索引仍完全有效）：
+  - `contributes.jsPanelCount` / `contributes.htmlPanelCount`：区分同源 JS 模块面板与隔离 HTML iframe 面板数量；
+  - `compatibility`：`{ workbench?: string, frontendApi?: number, platforms?: string[] }`，声明宿主最低版本与前端 API 要求；
+  - `changelog`：简短版本更新说明；`deprecated`：布尔值或撤回/不推荐原因字符串；
+  - `plugins.json` 的 `versions[]` 条目补充可选 `sha256`、`size`、`compatibility`、`deprecated`，使宿主无需猜测历史版本归档摘要。
 
 ---
 

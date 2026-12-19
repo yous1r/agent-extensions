@@ -126,7 +126,7 @@ export default function sessionTodosExtension(pi) {
   });
 
   // 每轮出站前把当前会话待办锚定注入模型可见上下文（不落盘转录，免疫上下文压缩）
-  pi.on('context', ({ messages }, ctx) => {
+  pi.on('context', async ({ messages }, ctx) => {
     if (!Array.isArray(messages) || messages.length === 0) return;
     const host = queryHost();
     const dataDir = resolveDataDir(host);
@@ -141,7 +141,9 @@ export default function sessionTodosExtension(pi) {
     });
     if (rawBlock === null || rawBlock === '') return;
 
-    const safeBlock = typeof host?.scrubText === 'function' ? host.scrubText(rawBlock) : rawBlock;
+    const safeBlock =
+      typeof host?.scrubText === 'function' ? await host.scrubText(rawBlock) : rawBlock;
+    if (typeof safeBlock !== 'string' || safeBlock === '') return;
     if (typeof host?.observeText === 'function') host.observeText(safeBlock);
 
     let lastUserIndex = -1;

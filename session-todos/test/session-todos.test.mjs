@@ -145,7 +145,8 @@ test('extension.mjs 端到端：todo_write 落盘通知 + context 注入脱敏 +
   const host = {
     dataDir: root,
     getSessionId: () => sid,
-    scrubText: (text) => text.replace(/SECRET_KEY/g, '{{API_KEY_12345678}}'),
+    // 真实宿主经 Rust host-pii 脱敏时返回 Promise；插件 context 钩子必须 await 后再使用
+    scrubText: async (text) => text.replace(/SECRET_KEY/g, '{{API_KEY_12345678}}'),
     observeText: (text) => observed.push(text),
   };
   const { pi, tools, handlers, emitted } = createFakePi(host);
@@ -182,7 +183,7 @@ test('extension.mjs 端到端：todo_write 落盘通知 + context 注入脱敏 +
     // 下一轮 context 钩子：注入待办块 + 执行 PII 脱敏 + 登记 observeText
     const onContext = handlers.get('context');
     assert.ok(onContext);
-    const out = onContext({ messages: [{ role: 'user', content: '继续下一步' }] }, ctx);
+    const out = await onContext({ messages: [{ role: 'user', content: '继续下一步' }] }, ctx);
     assert.ok(out && Array.isArray(out.messages));
     const injected = out.messages[0].content;
     assert.match(injected, /当前会话待办/);
@@ -191,11 +192,39 @@ test('extension.mjs 端到端：todo_write 落盘通知 + context 注入脱敏 +
     assert.match(injected, /上一轮结束时仍有任务处于「进行中」/);
     assert.match(injected, /继续下一步$/);
     assert.equal(observed.length, 1);
+    assert.equal(typeof observed[0], 'string', 'observeText 只能收到已脱敏的字符串而不是 Promise');
 
     // 工具摘要检查
     const summary = formatTodoToolSummary(res.details.state);
     assert.match(summary, /已完成 0 \/ 共 2/);
     assert.match(summary, /当前进行中：\[t1\]/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extension.mjs 兼容同步 scrubText 宿主实现', async () => {
+  const root = makeTempRoot();
+  const sid = 'session_sync_scrub_1';
+  const observed = [];
+  const host = {
+    dataDir: root,
+    getSessionId: () => sid,
+    scrubText: (text) => text.replace(/SYNC_SECRET/g, '{{TOKEN_sync1234}}'),
+    observeText: (text) => observed.push(text),
+  };
+  const { pi, tools, handlers } = createFakePi(host);
+  sessionTodosExtension(pi);
+  try {
+    const todoTool = tools.get('todo_write');
+    const ctx = { sessionManager: { getSessionId: () => sid } };
+    await todoTool.execute('call_sync', { todos: [{ id: 't1', content: '保护 SYNC_SECRET', status: 'in_progress' }] }, undefined, undefined, ctx);
+    const out = await handlers.get('context')({ messages: [{ role: 'user', content: '继续' }] }, ctx);
+    assert.ok(out && Array.isArray(out.messages));
+    assert.match(out.messages[0].content, /\{\{TOKEN_sync1234\}\}/);
+    assert.ok(!out.messages[0].content.includes('SYNC_SECRET'));
+    assert.equal(observed.length, 1);
+    assert.equal(typeof observed[0], 'string');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

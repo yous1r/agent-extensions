@@ -216,7 +216,10 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
     const serialized = serializeForSummary(toSummarize);
     const model = typeof cfg.summaryModel === 'string' ? cfg.summaryModel.trim() : '';
     if (model !== '' && serialized.trim() !== '') {
-      const scanned = ctx.pii.scan(serialized);
+      const scanned =
+        typeof ctx.pii.scanAsync === 'function'
+          ? await ctx.pii.scanAsync(serialized)
+          : ctx.pii.scan(serialized);
       const prompt = buildModelPrompt(scanned.text);
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         attempts += 1;

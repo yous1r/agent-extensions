@@ -78,6 +78,5 @@ npm run plugin -- link hello-panel
 详细协议与文档：
 - 分发与按需发布协议：[docs/distribution-protocol.md](docs/distribution-protocol.md)
 - 目录策划元数据维护：[catalog/README.md](catalog/README.md)
-- Workbench 宿主侧插件市场技术方案与开发排期：[docs/workbench-marketplace/README.md](docs/workbench-marketplace/README.md)
 
 宿主集成测试默认读取 `../workbench`，可设置 `WB_WORKBENCH_DIR` 指向其他 Workbench 源码目录。协议以 Workbench 的 `src/contract/index.ts`、`src/plugin-host/` 和 `apps/web/src/panels/plugin-runtime.tsx` 为准。修改摘要行为后还可在 Workbench 仓库运行 `npm run e2e:digest`，它使用临时数据目录和本地模拟后端，需独占端口 8878。

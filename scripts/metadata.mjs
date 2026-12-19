@@ -165,12 +165,43 @@ export function registerPluginMetadata(root, id, patch) {
 
 export function summarizeContributes(manifest) {
   const contributes = manifest.contributes ?? {};
+  const panels = Array.isArray(contributes.panels) ? contributes.panels : [];
+  let jsPanelCount = 0;
+  let htmlPanelCount = 0;
+  for (const panel of panels) {
+    if (!isRecord(panel)) continue;
+    const hasModule = nonEmpty(panel.module);
+    const hasHtml = nonEmpty(panel.html);
+    if (hasModule) jsPanelCount += 1;
+    else if (hasHtml) htmlPanelCount += 1;
+  }
   return {
     hasEntry: typeof manifest.entry === 'string' && manifest.entry.trim().length > 0,
     hasAgentExtension: typeof contributes.agentExtension === 'string' && contributes.agentExtension.trim().length > 0,
-    panelCount: Array.isArray(contributes.panels) ? contributes.panels.length : 0,
+    panelCount: panels.length,
+    jsPanelCount,
+    htmlPanelCount,
     chatOverlayCount: Array.isArray(contributes.chatOverlays) ? contributes.chatOverlays.length : 0,
   };
+}
+
+function validateCompatibility(compat, fieldPrefix) {
+  requireValue(isRecord(compat), `${fieldPrefix} 必须是对象`);
+  if (compat.workbench !== undefined) {
+    requireValue(nonEmpty(compat.workbench), `${fieldPrefix}.workbench 必须是非空字符串`);
+  }
+  if (compat.frontendApi !== undefined) {
+    requireValue(Number.isInteger(compat.frontendApi) && compat.frontendApi >= 1,
+      `${fieldPrefix}.frontendApi 必须是正整数`);
+  }
+  if (compat.platforms !== undefined) {
+    requireValue(Array.isArray(compat.platforms) && compat.platforms.every(nonEmpty),
+      `${fieldPrefix}.platforms 必须是非空字符串数组`);
+  }
+}
+
+function validateDeprecated(value, field) {
+  requireValue(typeof value === 'boolean' || nonEmpty(value), `${field} 必须是布尔值或非空字符串`);
 }
 
 export function readPluginPackageJson(root, id) {
@@ -238,10 +269,14 @@ export function buildReleaseManifest({
   sha256,
   size,
   fileCount,
+  compatibility,
+  changelog,
+  deprecated,
 }) {
   const info = resolvePluginMarketInfo(manifest, pkg, metaEntry);
   const resolvedTag = tag || pluginTag(manifest.id, manifest.version);
   const resolvedFilename = filename || archiveFilename(manifest.id, manifest.version);
+  const resolvedCompatibility = compatibility ?? manifest.compatibility ?? metaEntry?.compatibility;
   const releaseManifest = {
     schemaVersion: PROTOCOL_SCHEMA_VERSION,
     id: manifest.id,
@@ -256,6 +291,9 @@ export function buildReleaseManifest({
     ...(info.license ? { license: info.license } : {}),
     permissions: Array.isArray(manifest.permissions) ? [...manifest.permissions] : [],
     contributes: summarizeContributes(manifest),
+    ...(resolvedCompatibility !== undefined ? { compatibility: structuredClone(resolvedCompatibility) } : {}),
+    ...(changelog !== undefined ? { changelog } : {}),
+    ...(deprecated !== undefined ? { deprecated } : {}),
     repository,
     tag: resolvedTag,
     sourceCommit,
@@ -303,6 +341,23 @@ export function validateReleaseManifest(data) {
     Number.isInteger(data.contributes.panelCount) && data.contributes.panelCount >= 0 &&
     Number.isInteger(data.contributes.chatOverlayCount) && data.contributes.chatOverlayCount >= 0,
     'workbench-plugin.json contributes 摘要字段无效');
+  if (data.contributes.jsPanelCount !== undefined) {
+    requireValue(Number.isInteger(data.contributes.jsPanelCount) && data.contributes.jsPanelCount >= 0,
+      'workbench-plugin.json contributes.jsPanelCount 必须是非负整数');
+  }
+  if (data.contributes.htmlPanelCount !== undefined) {
+    requireValue(Number.isInteger(data.contributes.htmlPanelCount) && data.contributes.htmlPanelCount >= 0,
+      'workbench-plugin.json contributes.htmlPanelCount 必须是非负整数');
+  }
+  if (data.compatibility !== undefined) {
+    validateCompatibility(data.compatibility, 'workbench-plugin.json compatibility');
+  }
+  if (data.changelog !== undefined) {
+    requireValue(typeof data.changelog === 'string', 'workbench-plugin.json changelog 必须是字符串');
+  }
+  if (data.deprecated !== undefined) {
+    validateDeprecated(data.deprecated, 'workbench-plugin.json deprecated');
+  }
   if (data.repository !== '') checkUrl(data.repository, 'repository');
   requireValue(data.tag === pluginTag(data.id, data.version),
     `workbench-plugin.json tag 必须为 ${pluginTag(data.id, data.version)}，实际为 ${data.tag}`);
@@ -372,6 +427,9 @@ export function aggregateCatalog({
       kind: m.kind,
       permissions: [...m.permissions],
       contributes: { ...m.contributes },
+      ...(m.compatibility !== undefined ? { compatibility: structuredClone(m.compatibility) } : {}),
+      ...(m.changelog !== undefined ? { changelog: m.changelog } : {}),
+      ...(m.deprecated !== undefined ? { deprecated: m.deprecated } : {}),
       repository: m.repository,
       tag: m.tag,
       publishedAt: m.publishedAt,
@@ -382,6 +440,10 @@ export function aggregateCatalog({
         tag: v.tag,
         publishedAt: v.publishedAt,
         releaseManifest: releaseManifestUrl,
+        sha256: v.archive.sha256,
+        size: v.archive.size,
+        ...(v.compatibility !== undefined ? { compatibility: structuredClone(v.compatibility) } : {}),
+        ...(v.deprecated !== undefined ? { deprecated: v.deprecated } : {}),
       })),
     });
   }
@@ -426,11 +488,31 @@ export function validateCatalogIndex(data) {
     checkUrl(plugin.archive.url, `plugins[${plugin.id}].archive.url`);
     requireValue(typeof plugin.archive.sha256 === 'string' && SHA256_RE.test(plugin.archive.sha256),
       `plugins[${plugin.id}].archive.sha256 无效`);
+    if (plugin.compatibility !== undefined) {
+      validateCompatibility(plugin.compatibility, `plugins[${plugin.id}].compatibility`);
+    }
+    if (plugin.deprecated !== undefined) {
+      validateDeprecated(plugin.deprecated, `plugins[${plugin.id}].deprecated`);
+    }
     requireValue(Array.isArray(plugin.versions) && plugin.versions.length > 0,
       `plugins[${plugin.id}].versions 必须是非空数组`);
     for (const v of plugin.versions) {
       requireValue(isRecord(v) && isValidSemver(v.version), `plugins[${plugin.id}].versions 条目无效`);
       checkUrl(v.releaseManifest, `plugins[${plugin.id}].versions[${v.version}].releaseManifest`);
+      if (v.sha256 !== undefined) {
+        requireValue(typeof v.sha256 === 'string' && SHA256_RE.test(v.sha256),
+          `plugins[${plugin.id}].versions[${v.version}].sha256 无效`);
+      }
+      if (v.size !== undefined) {
+        requireValue(Number.isInteger(v.size) && v.size > 0,
+          `plugins[${plugin.id}].versions[${v.version}].size 必须是正整数`);
+      }
+      if (v.compatibility !== undefined) {
+        validateCompatibility(v.compatibility, `plugins[${plugin.id}].versions[${v.version}].compatibility`);
+      }
+      if (v.deprecated !== undefined) {
+        validateDeprecated(v.deprecated, `plugins[${plugin.id}].versions[${v.version}].deprecated`);
+      }
     }
   }
   return data;

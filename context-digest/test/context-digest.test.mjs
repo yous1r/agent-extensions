@@ -366,3 +366,40 @@ test('dispose 取消订阅', async () => {
   await wait(30);
   assert.equal(calls.compactions.length, 0);
 });
+
+test('优先调用异步 ctx.pii.scanAsync，缺失时回退同步 ctx.pii.scan', async () => {
+  let asyncCalls = 0;
+  let syncCalls = 0;
+  const prompts = [];
+  const entries = makeEntries(12);
+  entries[0].text = '第 0 轮需求：包含 SECRET_TOKEN 敏感信息，必须保留约束';
+
+  const { ctx, calls, emit } = makeCtx({
+    entries,
+    cfg: { thresholdPercent: 50, keepTurns: 5, summaryModel: 'demo/small', maxRetries: 0 },
+    complete: async (req) => {
+      prompts.push(req.prompt);
+      return { text: '## 目标\n异步脱敏摘要' };
+    },
+  });
+  ctx.pii = {
+    scan: (text) => {
+      syncCalls += 1;
+      return { text: String(text).replace(/SECRET_TOKEN/g, '[SYNC_MASK]'), hits: [] };
+    },
+    scanAsync: async (text) => {
+      asyncCalls += 1;
+      return { text: String(text).replace(/SECRET_TOKEN/g, '[ASYNC_MASK]'), hits: [] };
+    },
+  };
+
+  const handle = activate(ctx);
+  emit(ev);
+  assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
+  assert.equal(asyncCalls, 1);
+  assert.equal(syncCalls, 0);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /\[ASYNC_MASK\]/);
+  assert.ok(!prompts[0].includes('SECRET_TOKEN'));
+});

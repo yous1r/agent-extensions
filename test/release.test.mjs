@@ -228,6 +228,86 @@ test('aggregateCatalog 仅按已发布版本聚合，按 SemVer 降序选最新�
   assert.equal(index.plugins[0].version, '1.2.0');
   assert.equal(index.plugins[0].description, '更新后的中文简介');
   assert.deepEqual(index.plugins[0].versions.map(v => v.version), ['1.2.0', '1.1.0', '1.0.0']);
+  assert.equal(index.plugins[0].versions[2].sha256, 'b'.repeat(64));
+  assert.equal(index.plugins[0].versions[2].size, 2048);
+});
+
+test('协议 v1.1 扩展：区分 JS/HTML 面板摘要、保留历史版本独立摘要/兼容性/撤回标记并向后兼容旧 v1', () => {
+  const htmlRel = {
+    releaseManifestUrl: 'https://github.com/org/repo/releases/download/demo-panel-v1.0.0/workbench-plugin.json',
+    manifest: buildReleaseManifest({
+      manifest: {
+        id: 'demo-panel',
+        version: '1.0.0',
+        apiVersion: 1,
+        kind: 'panel',
+        name: '演示面板',
+        contributes: { panels: [{ type: 'demo-p', title: '演示', html: 'panel.html' }] },
+      },
+      repository: 'https://github.com/org/repo',
+      sourceCommit: '1'.repeat(40),
+      publishedAt: '2026-04-01T00:00:00.000Z',
+      archiveUrl: 'https://github.com/org/repo/releases/download/demo-panel-v1.0.0/demo-panel-1.0.0.tar.gz',
+      sha256: '1'.repeat(64),
+      size: 1024,
+      fileCount: 3,
+      deprecated: '旧版请升级至 2.0.0',
+    }),
+  };
+  const jsRel = {
+    releaseManifestUrl: 'https://github.com/org/repo/releases/download/demo-panel-v2.0.0/workbench-plugin.json',
+    manifest: buildReleaseManifest({
+      manifest: {
+        id: 'demo-panel',
+        version: '2.0.0',
+        apiVersion: 1,
+        kind: 'panel',
+        name: '演示面板',
+        contributes: { panels: [{ type: 'demo-p', title: '演示', module: 'panel.js' }] },
+      },
+      repository: 'https://github.com/org/repo',
+      sourceCommit: '2'.repeat(40),
+      publishedAt: '2026-04-10T00:00:00.000Z',
+      archiveUrl: 'https://github.com/org/repo/releases/download/demo-panel-v2.0.0/demo-panel-2.0.0.tar.gz',
+      sha256: '2'.repeat(64),
+      size: 2048,
+      fileCount: 4,
+      compatibility: { workbench: '>=0.2.0', frontendApi: 2 },
+      changelog: '升级至前端 API v2',
+    }),
+  };
+
+  assert.equal(htmlRel.manifest.contributes.htmlPanelCount, 1);
+  assert.equal(htmlRel.manifest.contributes.jsPanelCount, 0);
+  assert.equal(jsRel.manifest.contributes.htmlPanelCount, 0);
+  assert.equal(jsRel.manifest.contributes.jsPanelCount, 1);
+
+  const index = aggregateCatalog({
+    source: { id: 'workbench-official', name: '官方源', description: '', repository: 'https://github.com/org/repo' },
+    releases: [htmlRel, jsRel],
+  });
+  validateCatalogIndex(index);
+  const p = index.plugins[0];
+  assert.deepEqual(p.compatibility, { workbench: '>=0.2.0', frontendApi: 2 });
+  assert.equal(p.changelog, '升级至前端 API v2');
+  assert.equal(p.versions[0].sha256, '2'.repeat(64));
+  assert.equal(p.versions[1].sha256, '1'.repeat(64));
+  assert.equal(p.versions[1].size, 1024);
+  assert.equal(p.versions[1].deprecated, '旧版请升级至 2.0.0');
+
+  // 向后兼容：旧 v1 索引（无新可选字段）依然通过校验。
+  const legacy = structuredClone(index);
+  delete legacy.plugins[0].compatibility;
+  delete legacy.plugins[0].changelog;
+  delete legacy.plugins[0].contributes.jsPanelCount;
+  delete legacy.plugins[0].contributes.htmlPanelCount;
+  for (const v of legacy.plugins[0].versions) {
+    delete v.sha256;
+    delete v.size;
+    delete v.compatibility;
+    delete v.deprecated;
+  }
+  validateCatalogIndex(legacy);
 });
 
 test('按需单插件 plan、pack 与 verify 完整闭环，并拦截被篡改的归档', t => {
