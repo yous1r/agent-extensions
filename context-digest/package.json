@@ -1,6 +1,6 @@
 {
   "name": "workbench-plugin-context-digest",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "workbench service plugin: background context digest (compaction) with memory archive linkage",
