@@ -2,15 +2,18 @@
   "id": "context-digest",
   "kind": "service",
   "apiVersion": 1,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": "上下文摘要",
   "entry": "index.mjs",
   "permissions": ["session", "fs:read"],
   "config": {
     "schema": {
-      "thresholdPercent": 50,
+      "thresholdPercent": 70,
+      "targetPercent": 28,
       "keepTurns": 10,
       "summaryModel": "",
+      "summaryTimeoutMs": 10000,
+      "toolOutputMaxBytes": 32768,
       "maxRetries": 2,
       "enabled": true
     }

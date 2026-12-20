@@ -6,24 +6,45 @@ import { extractSummary } from '../lib/extractive.mjs';
 import { serializeForSummary } from '../lib/serialize.mjs';
 import { estimateAfterTokens } from '../lib/tokens.mjs';
 
-function makeEntries(turns) {
+function makeEntries(turns, repeat = 1) {
   const entries = [];
   for (let i = 0; i < turns; i += 1) {
-    entries.push({ id: `u${i}`, role: 'user', text: `第 ${i} 轮需求：必须保留约束 ${i}，不要删掉设计方向` });
-    entries.push({ id: `a${i}`, role: 'assistant', text: `第 ${i} 轮结论：采用方案 ${i}，修改 src/file${i}.ts` });
+    entries.push({
+      id: `u${i}`,
+      role: 'user',
+      text: `第 ${i} 轮需求：必须保留约束 ${i}，不要删掉设计方向${' 细节'.repeat(repeat)}`,
+    });
+    entries.push({
+      id: `a${i}`,
+      role: 'assistant',
+      text: `第 ${i} 轮结论：采用方案 ${i}，修改 src/file${i}.ts${' 说明'.repeat(repeat)}`,
+    });
   }
   return entries;
 }
 
 function makeCtx(overrides = {}) {
-  const calls = { compactions: [], contextEdits: [], logs: [], fragments: [], archives: [], completes: 0 };
+  const calls = { compactions: [], contextEdits: [], logs: [], fragments: [], archives: [], completes: 0, signals: [] };
   const listeners = new Set();
-  const cfg = { enabled: true, thresholdPercent: 50, keepTurns: 10, maxRetries: 2, ...overrides.cfg };
-  const entries = overrides.entries ?? makeEntries(12);
+  const cfgListeners = new Set();
+  const cfg = {
+    enabled: true,
+    thresholdPercent: 70,
+    targetPercent: 28,
+    keepTurns: 10,
+    maxRetries: 2,
+    summaryTimeoutMs: 10_000,
+    toolOutputMaxBytes: 32 * 1024,
+    ...overrides.cfg,
+  };
+  let entries = overrides.entries ?? makeEntries(12);
   const ctx = {
     logger: { warn() {}, info() {}, debug() {}, error() {} },
     getConfig: () => cfg,
-    onChangeConfig: () => () => {},
+    onChangeConfig: (cb) => {
+      cfgListeners.add(cb);
+      return () => cfgListeners.delete(cb);
+    },
     sessions: {
       onTurnComplete: (cb) => {
         listeners.add(cb);
@@ -55,35 +76,43 @@ function makeCtx(overrides = {}) {
     pii: { scan: (text) => ({ text: String(text).replace(/secret/gi, '[MASK]'), hits: [] }) },
     complete: async (req) => {
       calls.completes += 1;
+      calls.signals.push(req.signal);
       if (overrides.complete) return overrides.complete(req, calls.completes);
       return { text: `## 目标\n摘要 ${req.model}\n约束：保留` };
     },
     appendLog: (entry) => calls.logs.push(entry),
+    ...(overrides.contextLedger ? { contextLedger: overrides.contextLedger } : {}),
   };
   return {
     ctx,
     calls,
     cfg,
+    setEntries: (next) => {
+      entries = next;
+    },
     emit: (ev) => {
       for (const cb of [...listeners]) cb(ev);
+    },
+    emitConfigChange: () => {
+      for (const cb of [...cfgListeners]) cb(cfg);
     },
   };
 }
 
-const usage = { tokens: 6000, contextWindow: 10000, percent: 60 };
-const ev = {
+const highUsage = { tokens: 7200, contextWindow: 10000, percent: 72 };
+const baseEv = {
   sessionId: 's1',
   scene: 'coding',
   projectPath: '/proj/app',
   stopReason: 'end',
-  usage: { inputTokens: 6000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
-  contextUsage: usage,
+  usage: { inputTokens: 7200, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  contextUsage: highUsage,
 };
 
 function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
-async function waitFor(fn, timeoutMs = 1500) {
+async function waitFor(fn, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (fn()) return true;
@@ -99,9 +128,7 @@ test('selectSummarizeRange 保留最近 10 轮原文，切点在 user 消息', (
   assert.equal(range.firstKeptEntryId, 'u2');
   assert.equal(range.toSummarize.length, 4);
   assert.equal(range.kept.length, 20);
-  // 恰好 10 轮：无可摘要
   assert.equal(selectSummarizeRange(makeEntries(10), 10), null);
-  // 少于 10 轮
   assert.equal(selectSummarizeRange(makeEntries(3), 10), null);
 });
 
@@ -134,46 +161,176 @@ test('estimateAfterTokens 不高于压缩前、至少 1', () => {
   assert.ok(estimateAfterTokens(0, 10, 0, 0) >= 1);
 });
 
-test('低于阈值不触发', async () => {
-  const { ctx, calls, emit } = makeCtx();
-  activate(ctx);
-  emit({ ...ev, contextUsage: { tokens: 3000, contextWindow: 10000, percent: 30 } });
-  await wait(30);
-  assert.equal(calls.compactions.length, 0);
+test('纯水位锯齿波：低于 thresholdPercent 时即便轮数远超 keepTurns 也严格静默（保 Prompt Cache）', async () => {
+  const entries = makeEntries(20);
+  entries.push({ id: 't_old', role: 'toolResult', toolName: 'bash', text: 'x'.repeat(5000), isError: false });
+  const { ctx, calls, emit } = makeCtx({
+    entries,
+    cfg: { thresholdPercent: 70, targetPercent: 28, keepTurns: 5 },
+  });
+  const handle = activate(ctx);
+  emit({ ...baseEv, contextUsage: { tokens: 6800, contextWindow: 10000, percent: 68 } });
+  await wait(40);
+  handle.dispose();
+  assert.equal(calls.compactions.length, 0, '静默期禁止 appendCompaction');
+  assert.equal(calls.contextEdits.length, 0, '静默期禁止 context_edit 破坏前缀缓存');
   assert.equal(calls.logs.length, 0);
 });
 
-test('达到阈值 + 配置小模型：写 compaction、归档、摘要片段、日志', async () => {
-  const { ctx, calls, emit } = makeCtx({ cfg: { summaryModel: 'small/model' } });
-  activate(ctx);
-  emit(ev);
+test('高水位但轮数不足 keepTurns：仍按水位切分摘要较早轮次（至少保留最后 1 轮）', async () => {
+  const entries = [
+    { id: 'u0', role: 'user', text: '第 0 轮需求：' + '旧工具调用背景'.repeat(600) },
+    { id: 'a0', role: 'assistant', text: '第 0 轮结论：' + '分析结果'.repeat(800) },
+    { id: 'u1', role: 'user', text: '第 1 轮需求：继续实现' },
+    { id: 'a1', role: 'assistant', text: '第 1 轮结论：完成 A' },
+    { id: 'u2', role: 'user', text: '第 2 轮需求：补充测试' },
+    { id: 'a2', role: 'assistant', text: '第 2 轮结论：完成 B' },
+  ];
+  const { ctx, calls, emit } = makeCtx({
+    entries,
+    cfg: { thresholdPercent: 70, targetPercent: 28, keepTurns: 10 },
+  });
+  const handle = activate(ctx);
+  emit(baseEv);
   assert.ok(await waitFor(() => calls.logs.length > 0));
-  assert.equal(calls.completions ?? calls.completes, 1);
+  handle.dispose();
+  assert.equal(calls.compactions.length, 1);
+  assert.equal(calls.compactions[0].input.firstKeptEntryId, 'u1');
+  assert.equal(calls.logs[0].action, 'fallback');
+  assert.equal(calls.logs[0].summarizedEntries, 2);
+});
+
+test('达到高水位 + 配置小模型：一次性压回目标水位、写 compaction、归档、摘要片段、日志', async () => {
+  const { ctx, calls, emit } = makeCtx({ cfg: { summaryModel: 'small/model' } });
+  const handle = activate(ctx);
+  emit(baseEv);
+  assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
+  assert.equal(calls.completes, 1);
+  assert.ok(calls.signals[0] instanceof AbortSignal, '应传入硬超时 AbortSignal');
   assert.equal(calls.compactions.length, 1);
   const c = calls.compactions[0];
   assert.equal(c.sessionId, 's1');
-  assert.equal(c.input.firstKeptEntryId, 'u2');
   assert.match(c.input.summary, /摘要 small\/model/);
-  assert.equal(c.input.tokensBefore, 6000);
+  assert.equal(c.input.tokensBefore, 7200);
   // 归档 + 摘要片段（带归档指针）
   assert.equal(calls.archives.length, 1);
   assert.match(calls.archives[0].input.content, /第 0 轮需求/);
   assert.equal(calls.fragments.length, 1);
   assert.equal(calls.fragments[0].kind, 'summary');
   assert.match(calls.fragments[0].body, /archive: arc-1/);
-  // 日志：动作 = digest，模型模式，带压缩比
+  // 日志：一次性压回低水位（<= 35% 窗口）
   const log = calls.logs[0];
   assert.equal(log.action, 'digest');
   assert.equal(log.mode, 'model');
   assert.equal(log.model, 'small/model');
-  assert.ok(log.ratio > 1);
-  assert.equal(log.summarizedEntries, 4);
-  assert.equal(log.keptEntries, 20);
-  assert.equal(log.keepTurns, 10);
-  assert.ok(typeof log.tokensAfter === 'number' && log.tokensAfter < log.tokensBefore);
+  assert.ok(log.ratio > 2, `ratio=${log.ratio}`);
+  assert.ok(log.tokensAfter <= 3500, `tokensAfter=${log.tokensAfter}`);
 });
 
-test('保留轮里的旧工具输出用 context_edit 折叠，最近 2 轮保持原文，压缩比明显提高', async () => {
+test('小模型硬超时：超时立即 Abort 并无感降级到本地摘要，不卡死', async () => {
+  let aborted = false;
+  const { ctx, calls, emit } = makeCtx({
+    cfg: { summaryModel: 'slow/model', maxRetries: 3, summaryTimeoutMs: 2000 },
+    complete: (req) =>
+      new Promise((_resolve, reject) => {
+        req.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(new Error('aborted'));
+        });
+      }),
+  });
+  const started = Date.now();
+  const handle = activate(ctx);
+  emit(baseEv);
+  assert.ok(await waitFor(() => calls.logs.length > 0, 3500));
+  handle.dispose();
+  const elapsed = Date.now() - started;
+  assert.equal(aborted, true, '超时后应立即触发 AbortSignal');
+  assert.equal(calls.completes, 1, '超时后直接降级不再多轮重复拖延');
+  assert.ok(elapsed < 3200, `elapsed=${elapsed}ms`);
+  assert.equal(calls.compactions.length, 1);
+  assert.equal(calls.logs[0].action, 'fallback');
+  assert.match(calls.logs[0].error ?? '', /超时/);
+});
+
+test('后台预热：预热水位只算进内存不破缓存，达到高水位时毫秒级复用且不再重复调模型', async () => {
+  const entries = makeEntries(12);
+  const { ctx, calls, emit } = makeCtx({
+    entries,
+    cfg: { summaryModel: 'small/model', thresholdPercent: 70, targetPercent: 28 },
+  });
+  const handle = activate(ctx);
+  // 1) 60% 进入预热区（70 - 12 = 58%）：后台调一次小模型算进内存，绝不写 compaction 或 context_edit
+  emit({ ...baseEv, contextUsage: { tokens: 6000, contextWindow: 10000, percent: 60 } });
+  assert.ok(await waitFor(() => calls.completes === 1));
+  await wait(30);
+  assert.equal(calls.compactions.length, 0, '预热期间绝不写回 compaction 破缓存');
+  assert.equal(calls.contextEdits.length, 0, '预热期间绝不折叠工具输出破缓存');
+  assert.equal(calls.logs.length, 0);
+
+  // 2) 达到 70% 高水位（相同切片指纹）：直接命中预热缓存写回，不再次调用 complete
+  emit({ ...baseEv, contextUsage: { tokens: 7100, contextWindow: 10000, percent: 71 } });
+  assert.ok(await waitFor(() => calls.logs.length === 1));
+  handle.dispose();
+  assert.equal(calls.completes, 1, '高水位应命中预热缓存，不再二次调用小模型');
+  assert.equal(calls.compactions.length, 1);
+  assert.equal(calls.compactions[0].input.details.preheated, true);
+  assert.equal(calls.logs[0].action, 'digest');
+});
+
+test('复用宿主 ctx.contextLedger：客观账本 + todos + 小模型决策结论合并输出', async () => {
+  let receivedModelNotes = '';
+  let receivedArchiveId = '';
+  let receivedTodos = null;
+  const mockLedger = {
+    buildSummary(input) {
+      receivedModelNotes = input.modelNotes ?? '';
+      receivedArchiveId = input.archiveId ?? '';
+      receivedTodos = input.todos ?? null;
+      return `## 上下文状态账本\n- todos=${input.todos?.length ?? 0}\n- notes=${input.modelNotes ?? ''}\n- arc=${input.archiveId ?? ''}`;
+    },
+    planSawtooth(input) {
+      return {
+        range: {
+          firstKeptEntryId: input.entries[4].id,
+          toSummarize: input.entries.slice(0, 4),
+          kept: input.entries.slice(4),
+        },
+        foldPlan: { edits: [], charsSaved: 0 },
+        tokensBefore: input.tokensBefore,
+        allChars: 1000,
+        tokensPerChar: 7.2,
+        targetTokens: 2800,
+        hardCapTokens: 5000,
+        estimatedTokensAfter: 2500,
+        keepTurns: input.keepTurns,
+      };
+    },
+    planToolFolds() {
+      return { edits: [], charsSaved: 0 };
+    },
+    computePreheatPercent: () => 58,
+    safeTruncate: (t) => t,
+    estimateAfterTokens: () => 2500,
+    readSessionTodos: () => [{ id: 't1', content: '升级插件', status: 'in_progress' }],
+  };
+
+  const { ctx, calls, emit } = makeCtx({
+    cfg: { summaryModel: 'small/model' },
+    contextLedger: mockLedger,
+  });
+  const handle = activate(ctx);
+  emit(baseEv);
+  assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
+  assert.match(receivedModelNotes, /摘要 small\/model/);
+  assert.equal(receivedArchiveId, 'arc-1');
+  assert.equal(receivedTodos?.length, 1);
+  assert.match(calls.compactions[0].input.summary, /## 上下文状态账本/);
+});
+
+test('保留轮里的旧工具输出在高水位一次性批量折叠，压缩比明显提高', async () => {
   const entries = [];
   for (let i = 0; i < 12; i += 1) {
     entries.push({ id: `u${i}`, role: 'user', text: `第 ${i} 轮需求：保留约束` });
@@ -181,48 +338,50 @@ test('保留轮里的旧工具输出用 context_edit 折叠，最近 2 轮保持
     entries.push({ id: `t${i}`, role: 'toolResult', toolName: 'bash', text: 'x'.repeat(4000), isError: false });
   }
   const { ctx, calls, emit } = makeCtx({ entries });
-  activate(ctx);
-  emit(ev);
+  const handle = activate(ctx);
+  emit(baseEv);
   assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
   assert.equal(calls.contextEdits.length, 1);
   const edits = calls.contextEdits[0].edits;
-  // 保留轮为 2..11，最近 2 轮(10,11)保持原文，只折叠 2..9 的工具输出（t0/t1 在摘要范围，不动）
-  assert.deepEqual(edits.map((e) => e.targetId), ['t2','t3','t4','t5','t6','t7','t8','t9']);
+  assert.ok(edits.length > 0);
   for (const edit of edits) {
     assert.match(edit.content, /工具输出已折叠/);
     assert.ok(edit.content.length < 200);
   }
   const log = calls.logs[0];
-  assert.equal(log.foldedToolResults, 8);
+  assert.ok(log.foldedToolResults > 0);
   assert.ok(log.ratio > 2, `ratio=${log.ratio}`);
   assert.ok(log.savedPercent > 50);
 });
 
-test('小模型失败：按 maxRetries 重试后回退确定性抽取摘要', async () => {
+test('小模型非超时异常：按 maxRetries 重试后回退本地摘要', async () => {
   const { ctx, calls, emit } = makeCtx({
     cfg: { summaryModel: 'small/model', maxRetries: 2 },
     complete: () => {
       throw new Error('boom');
     },
   });
-  activate(ctx);
-  emit(ev);
+  const handle = activate(ctx);
+  emit(baseEv);
   assert.ok(await waitFor(() => calls.logs.length > 0));
-  assert.equal(calls.completes, 3); // 1 + 2 次重试
+  handle.dispose();
+  assert.equal(calls.completes, 3);
   assert.equal(calls.compactions.length, 1);
   assert.match(calls.compactions[0].input.summary, /历史摘要（确定性抽取）/);
   const log = calls.logs[0];
   assert.equal(log.action, 'fallback');
   assert.equal(log.mode, 'extractive');
   assert.equal(log.attempts, 3);
-  assert.match(log.error ?? '', /已回退抽取/);
+  assert.match(log.error ?? '', /已回退本地账本/);
 });
 
-test('未配置小模型：直接确定性抽取，不调用 complete', async () => {
+test('未配置小模型：直接本地摘要，不调用 complete', async () => {
   const { ctx, calls, emit } = makeCtx();
-  activate(ctx);
-  emit(ev);
+  const handle = activate(ctx);
+  emit(baseEv);
   assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
   assert.equal(calls.completes, 0);
   const log = calls.logs[0];
   assert.equal(log.action, 'fallback');
@@ -230,139 +389,51 @@ test('未配置小模型：直接确定性抽取，不调用 complete', async ()
   assert.equal(log.attempts, 0);
 });
 
-test('usage tokens/percent 为 null 时按 snapshot 文本估算，仍能触发摘要', async () => {
+test('usage tokens/percent 为 null 时按 snapshot 文本估算，达到阈值仍触发摘要', async () => {
   const { ctx, calls, emit } = makeCtx({ cfg: { thresholdPercent: 1 } });
-  activate(ctx);
-  emit({ ...ev, contextUsage: { tokens: null, contextWindow: 10000, percent: null } });
+  const handle = activate(ctx);
+  emit({ ...baseEv, contextUsage: { tokens: null, contextWindow: 10000, percent: null } });
   assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
   assert.equal(calls.compactions.length, 1);
-  const log = calls.logs[0];
-  assert.ok(log.tokensBefore > 0);
-  assert.equal(log.action, 'fallback');
+  assert.ok(calls.logs[0].tokensBefore > 0);
+  assert.equal(calls.logs[0].action, 'fallback');
 });
 
-test('保留轮本身过高（>60% 窗口）时继续摘要更近轮次，至少保留最后 1 轮', async () => {
-  const entries = [];
-  for (let i = 0; i < 12; i += 1) {
-    // 前 2 轮很小，后面 10 轮都很大：保留 10 轮会占掉 >60% 窗口
-    const body = i < 2 ? 's' : 'x'.repeat(1000);
-    entries.push({ id: `u${i}`, role: 'user', text: `第 ${i} 轮 ${body}` });
-    entries.push({ id: `a${i}`, role: 'assistant', text: `结论 ${body}` });
-  }
-  const { ctx, calls, emit } = makeCtx({ entries });
-  activate(ctx);
-  emit({ ...ev, contextUsage: { tokens: 6500, contextWindow: 10000, percent: 65 } });
-  assert.ok(await waitFor(() => calls.logs.length > 0));
-  assert.equal(calls.compactions.length, 1);
-  // 默认保留 10 轮从 u2 开始，硬上限触发后继续推进切点（不会停在 u2）
-  assert.notEqual(calls.compactions[0].input.firstKeptEntryId, 'u2');
-  assert.ok(calls.logs[0].keptEntries < 20, `keptEntries=${calls.logs[0].keptEntries}`);
-});
-
-test('高压下继续折叠最近 2 轮里的旧工具输出，但保留最新 8 条大工具输出原文', async () => {
-  const entries = [];
-  for (let i = 0; i < 12; i += 1) {
-    entries.push({ id: `u${i}`, role: 'user', text: `第 ${i} 轮需求` });
-    entries.push({ id: `a${i}`, role: 'assistant', text: `第 ${i} 轮结论` });
-    if (i >= 10) {
-      for (let j = 0; j < 10; j += 1) {
-        entries.push({ id: `t${i}_${j}`, role: 'toolResult', toolName: 'bash', text: 'y'.repeat(4000), isError: false });
-      }
-    }
-  }
-  const { ctx, calls, emit } = makeCtx({ entries });
-  activate(ctx);
-  emit(ev);
-  assert.ok(await waitFor(() => calls.logs.length > 0));
-  const edits = calls.contextEdits[0]?.edits ?? [];
-  const editedIds = edits.map((e) => e.targetId);
-  // 最近 2 轮共 20 条工具输出：从最旧的开始继续折叠，但始终保留最新 8 条大工具输出原文
-  assert.ok(editedIds.length >= 10, `edited=${editedIds.length}`);
-  assert.ok(editedIds.includes('t10_0'));
-  for (let j = 2; j < 10; j += 1) {
-    assert.ok(!editedIds.includes(`t11_${j}`), `t11_${j} 应保留原文`);
-  }
-});
-
-test('没有可摘要的旧轮次（<= keepTurns）时只折叠工具输出，日志 action=fold', async () => {
-  const entries = [];
-  for (let i = 0; i < 4; i += 1) {
-    entries.push({ id: `u${i}`, role: 'user', text: `第 ${i} 轮需求` });
-    entries.push({ id: `a${i}`, role: 'assistant', text: `第 ${i} 轮结论` });
-    entries.push({ id: `t${i}`, role: 'toolResult', toolName: 'bash', text: 'z'.repeat(4000), isError: false });
-  }
-  const { ctx, calls, emit } = makeCtx({ entries, cfg: { keepTurns: 5 } });
-  activate(ctx);
-  emit(ev);
-  assert.ok(await waitFor(() => calls.logs.length > 0));
-  assert.equal(calls.compactions.length, 0);
-  assert.equal(calls.contextEdits.length, 1);
-  assert.deepEqual(calls.contextEdits[0].edits.map((e) => e.targetId), ['t0', 't1']);
-  const log = calls.logs[0];
-  assert.equal(log.action, 'fold');
-  assert.equal(log.summarizedEntries, 0);
-  assert.ok(log.savedPercent > 0);
-});
-
-test('硬上限兜底：最近保留的工具输出本身超限时，从最旧开始继续折叠直到压回 60% 窗口', async () => {
-  const entries = [];
-  for (let i = 0; i < 5; i += 1) {
-    entries.push({ id: `u${i}`, role: 'user', text: `第 ${i} 轮需求` });
-    entries.push({ id: `a${i}`, role: 'assistant', text: `第 ${i} 轮结论` });
-  }
-  // 最后一轮塞 10 条超大工具输出：保留最近 8 条原文仍会超过 60% 硬上限
-  entries.push({ id: 'u5', role: 'user', text: '第 5 轮需求' });
-  entries.push({ id: 'a5', role: 'assistant', text: '第 5 轮结论' });
+test('只有 1 轮（无多轮历史）高占用时走批量工具折叠，action=fold 且压回硬上限', async () => {
+  const entries = [
+    { id: 'u0', role: 'user', text: '第 0 轮需求' },
+    { id: 'a0', role: 'assistant', text: '第 0 轮结论' },
+  ];
   for (let j = 0; j < 10; j += 1) {
-    entries.push({ id: `t5_${j}`, role: 'toolResult', toolName: 'bash', text: 'q'.repeat(4000), isError: false });
+    entries.push({ id: `t${j}`, role: 'toolResult', toolName: 'bash', text: 'q'.repeat(4000), isError: false });
   }
   const { ctx, calls, emit } = makeCtx({ entries });
-  activate(ctx);
-  emit({ ...ev, contextUsage: { tokens: 8000, contextWindow: 10000, percent: 80 } });
+  const handle = activate(ctx);
+  emit({ ...baseEv, contextUsage: { tokens: 8000, contextWindow: 10000, percent: 80 } });
   assert.ok(await waitFor(() => calls.logs.length > 0));
+  handle.dispose();
   assert.equal(calls.compactions.length, 0);
   const editedIds = calls.contextEdits[0].edits.map((e) => e.targetId);
-  assert.ok(editedIds.includes('t5_0'));
-  assert.ok(editedIds.includes('t5_1'));
-  // 最近 8 条原本受保护；为了守住硬上限需要继续折叠最旧的 t5_2，但最新几条仍保留原文
-  assert.ok(editedIds.includes('t5_2'), `edited=${editedIds.join(',')}`);
-  assert.ok(!editedIds.includes('t5_9'));
+  assert.ok(editedIds.includes('t0'));
+  assert.ok(editedIds.includes('t1'));
+  assert.ok(editedIds.includes('t2'));
+  assert.ok(!editedIds.includes('t9'));
   const log = calls.logs[0];
   assert.equal(log.action, 'fold');
   assert.ok(log.tokensAfter <= 6000, `tokensAfter=${log.tokensAfter}`);
 });
 
-test('keepTurns 下限 5：传 3 仍然保留 5 轮，传 5 正常保存', async () => {
-  const { ctx, calls, emit } = makeCtx({ cfg: { keepTurns: 3 } });
-  activate(ctx);
-  emit(ev);
-  assert.ok(await waitFor(() => calls.logs.length > 0));
-  assert.equal(calls.compactions[0].input.firstKeptEntryId, 'u7');
-  assert.equal(calls.logs[0].keepTurns, 5);
-
-  const five = makeCtx({ cfg: { keepTurns: 5 } });
-  activate(five.ctx);
-  five.emit(ev);
-  assert.ok(await waitFor(() => five.calls.logs.length > 0));
-  assert.equal(five.calls.compactions[0].input.firstKeptEntryId, 'u7');
-  assert.equal(five.calls.logs[0].keepTurns, 5);
-});
-
-test('会话忙碌时不写回', async () => {
+test('会话忙碌时不写回；dispose 后不再触发', async () => {
   let busy = true;
   const { ctx, calls, emit } = makeCtx({ busy: () => busy });
-  activate(ctx);
-  emit(ev);
+  const handle = activate(ctx);
+  emit(baseEv);
   await wait(30);
   assert.equal(calls.compactions.length, 0);
   busy = false;
-});
-
-test('dispose 取消订阅', async () => {
-  const { ctx, calls, emit } = makeCtx();
-  const handle = activate(ctx);
   handle.dispose();
-  emit(ev);
+  emit(baseEv);
   await wait(30);
   assert.equal(calls.compactions.length, 0);
 });
@@ -376,7 +447,7 @@ test('优先调用异步 ctx.pii.scanAsync，缺失时回退同步 ctx.pii.scan'
 
   const { ctx, calls, emit } = makeCtx({
     entries,
-    cfg: { thresholdPercent: 50, keepTurns: 5, summaryModel: 'demo/small', maxRetries: 0 },
+    cfg: { thresholdPercent: 70, targetPercent: 28, keepTurns: 5, summaryModel: 'demo/small', maxRetries: 0 },
     complete: async (req) => {
       prompts.push(req.prompt);
       return { text: '## 目标\n异步脱敏摘要' };
@@ -394,7 +465,7 @@ test('优先调用异步 ctx.pii.scanAsync，缺失时回退同步 ctx.pii.scan'
   };
 
   const handle = activate(ctx);
-  emit(ev);
+  emit(baseEv);
   assert.ok(await waitFor(() => calls.logs.length > 0));
   handle.dispose();
   assert.equal(asyncCalls, 1);

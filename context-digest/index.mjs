@@ -1,45 +1,44 @@
 /**
- * context-digest —— workbench 的后台上下文摘要服务插件（kind: service）。
+ * context-digest —— workbench 的后台上下文锯齿波摘要服务插件（kind: service）。
  *
- * 触发：主对话一轮结束且上下文占用 >= 阈值（默认 50%）才动作。
- * 动作：保留最近 keepTurns（>=5，默认 10）轮原文，把更早的历史精简成摘要；
- *       1) 先经 PII 脱敏交给单独配置的小模型总结（失败按 maxRetries 重试）
- *       2) 小模型失败/未配置 → 确定性抽取摘要兜底
- *       3) 摘要写进引擎会话（compaction 条目），影响后续所有轮
- *       4) 保留轮里较早的工具输出用 context_edit 折叠成短占位，必要时在高压下继续折叠更近的旧工具输出
- *       5) 原始消息归档到 memory/archive，摘要写成 kind=summary 记忆片段（带归档指针）
- *       6) 写一条日志（时间/操作/压缩比/详情），状态栏图标悬停可见
- *
- * 不依赖主对话模型；同会话单飞，不阻塞对话，写回前再确认会话空闲。
+ * 锯齿波（Sawtooth）策略（保 Prompt Cache 优先 + 永不触发厂商数分钟远程压缩）：
+ * - 静默期（占用 < thresholdPercent，默认 70%）：
+ *   严格 Append-Only，绝不执行 appendCompaction 或 context_edit，让连续几十轮 100% 吃满前缀缓存；
+ *   若配置了 summaryModel 且占用进入预热区，仅在后台内存异步预计算旧轮次决策摘要（绝不写回会话）。
+ * - 复位期（占用 >= thresholdPercent）：
+ *   一次性把历史深压回 targetPercent（默认 28%，约 25%–30%），同步完成：
+ *   1) 优先复用主仓库 `ctx.contextLedger` 的 5 分区锚定状态账本 + 锯齿波规划器；
+ *   2) 如配置了 summaryModel，带严格硬超时（summaryTimeoutMs，默认 10s）调小模型提炼决策结论，
+ *      命中预热缓存时毫秒复用；超时或失败自动按 maxRetries 重试并无感降级纯本地账本；
+ *   3) 一次写回 compaction + 一次批量折叠保留轮旧工具输出；
+ *   4) 原始消息归档至 memory/archive，摘要写成 kind=summary 记忆片段（带归档指针）；
+ *   5) 写入日志（时间/操作/压缩比/折叠统计/详情），状态栏图标悬停可见。
  */
+import { createHash } from 'node:crypto';
 import { buildModelPrompt, serializeForSummary, SYSTEM_PROMPT, truncate } from './lib/serialize.mjs';
 import { extractSummary } from './lib/extractive.mjs';
 import { buildArchiveMarkdown } from './lib/archive.mjs';
-import { estimateAfterTokens } from './lib/tokens.mjs';
+import { estimateAfterTokens as fallbackEstimateAfterTokens } from './lib/tokens.mjs';
+import { selectSummarizeRangeAt, userTurnIndexes } from './lib/cut.mjs';
 
 const MIN_KEEP_TURNS = 5;
-const MAX_SUMMARY_CHARS = 1600;
-/** 最近 N 轮里的工具输出优先保留原文；更早但仍属于「保留轮」的工具输出用短占位折叠（只影响模型上下文投影） */
+const DEFAULT_THRESHOLD_PERCENT = 70;
+const DEFAULT_TARGET_PERCENT = 28;
+const DEFAULT_SUMMARY_TIMEOUT_MS = 10_000;
+const MAX_SUMMARY_CHARS = 4800;
 const KEEP_FULL_TOOL_TURNS = 2;
-/** 需要继续折叠保留轮里的工具输出时，至少保留最近 N 条大工具输出的原文 */
 const KEEP_RECENT_TOOL_RESULTS = 8;
-/** 小于该字符数的工具输出不值得折叠，避免占位文本比原文还长 */
 const MIN_FOLD_CHARS = 400;
 const FOLD_ERROR_PREVIEW_CHARS = 240;
-/**
- * 无 provider usage（例如 compaction 后首轮就溢出）时的兜底 token 估算：
- * snapshot 文本不含 thinking / system / 工具声明，中文 tokenizer 约 1~2 字符/token，
- * 这里按 2 字符/token 保守估算，宁可多压缩也不要漏触发。
- */
+/** 无 provider usage 时的保守字符/token 估算，避免漏触发 */
 const FALLBACK_CHARS_PER_TOKEN = 2;
-/** 压缩后估算目标：阈值的一半左右，但限制在窗口的 8%~45% */
-const SOFT_TARGET_OF_THRESHOLD = 0.6;
-const SOFT_TARGET_MIN_RATIO = 0.08;
-const SOFT_TARGET_MAX_RATIO = 0.45;
-/** 硬上限：保留轮 + 折叠后仍高于窗口 60% 时，继续摘要更近的轮次（至少保留最后 1 轮） */
-const HARD_CAP_RATIO = 0.6;
+/** 预热内存缓存：最多 32 个会话、15 分钟过期 */
+const PREHEAT_CACHE_MAX = 32;
+const PREHEAT_CACHE_TTL_MS = 15 * 60 * 1000;
 
 const inFlight = new Set();
+const preheatInFlight = new Set();
+const preheatCache = new Map();
 
 function isoNow() {
   return new Date().toISOString();
@@ -62,56 +61,98 @@ function entryChars(entry) {
 function sumChars(entries) {
   return entries.reduce((n, e) => n + entryChars(e), 0);
 }
-/** 返回每个 user 消息在 entries 里的下标（轮次切点） */
-function userTurnIndexes(entries) {
-  const out = [];
-  if (!Array.isArray(entries)) return out;
-  for (let i = 0; i < entries.length; i += 1) {
-    if (entries[i] && entries[i].role === 'user') out.push(i);
-  }
-  return out;
-}
-/** 按指定条目下标切分「待摘要 / 保留」；切点必须落在 user 消息上且不能是首条 */
-function selectSummarizeRangeAt(entries, cutIndex) {
-  if (!Array.isArray(entries) || entries.length === 0) return null;
-  if (!Number.isInteger(cutIndex) || cutIndex <= 0 || cutIndex >= entries.length) return null;
-  if (!entries[cutIndex] || entries[cutIndex].role !== 'user') return null;
-  return {
-    firstKeptEntryId: entries[cutIndex].id,
-    toSummarize: entries.slice(0, cutIndex),
-    kept: entries.slice(cutIndex),
-  };
-}
 function usableTokens(usage) {
   return typeof usage?.tokens === 'number' && Number.isFinite(usage.tokens) && usage.tokens > 0
     ? usage.tokens
     : null;
 }
-function usablePercent(usage) {
-  return typeof usage?.percent === 'number' && Number.isFinite(usage.percent) ? usage.percent : null;
+
+function fingerprintEntries(entries) {
+  const h = createHash('sha256');
+  for (const e of entries) {
+    h.update(String(e?.id ?? ''));
+    h.update('\0');
+    h.update(String(e?.role ?? ''));
+    h.update('\0');
+    h.update(String(typeof e?.text === 'string' ? e.text.length : 0));
+    h.update('\n');
+  }
+  return h.digest('hex').slice(0, 24);
+}
+
+function getPreheat(sessionId) {
+  const item = preheatCache.get(sessionId);
+  if (!item) return null;
+  if (Date.now() - item.createdAt > PREHEAT_CACHE_TTL_MS) {
+    preheatCache.delete(sessionId);
+    return null;
+  }
+  return item;
+}
+
+function setPreheat(sessionId, entry) {
+  preheatCache.delete(sessionId);
+  preheatCache.set(sessionId, entry);
+  if (preheatCache.size > PREHEAT_CACHE_MAX) {
+    const oldest = preheatCache.keys().next().value;
+    if (oldest !== undefined) preheatCache.delete(oldest);
+  }
 }
 
 export function activate(ctx) {
-  const off = ctx.sessions.onTurnComplete((ev) => {
+  const offTurn = ctx.sessions.onTurnComplete((ev) => {
     void handleTurn(ctx, ev).catch((err) => {
       ctx.logger?.warn?.(`context-digest 处理异常: ${errorText(err)}`);
     });
   });
+  const offCfg =
+    typeof ctx.onChangeConfig === 'function'
+      ? ctx.onChangeConfig(() => {
+          // 摘要模型或水位参数变更后清空预热缓存，防止复用旧模型产物
+          preheatCache.clear();
+        })
+      : () => {};
   return {
     dispose() {
-      off();
+      offTurn();
+      offCfg();
+      preheatCache.clear();
     },
   };
 }
 
+function resolveThresholdPercent(cfg) {
+  const raw = Number(cfg?.thresholdPercent);
+  return Number.isFinite(raw) && raw >= 1 && raw <= 99 ? Math.trunc(raw) : DEFAULT_THRESHOLD_PERCENT;
+}
+
+function resolveTargetPercent(cfg, thresholdPercent) {
+  const raw = Number(cfg?.targetPercent);
+  const base = Number.isFinite(raw) && raw >= 5 && raw <= 95 ? Math.trunc(raw) : DEFAULT_TARGET_PERCENT;
+  const maxAllowed = thresholdPercent > 5 ? thresholdPercent - 1 : thresholdPercent;
+  return Math.min(base, maxAllowed);
+}
+
+function resolveSummaryTimeoutMs(cfg) {
+  const raw = Number(cfg?.summaryTimeoutMs);
+  if (!Number.isFinite(raw)) return DEFAULT_SUMMARY_TIMEOUT_MS;
+  return Math.min(60_000, Math.max(2_000, Math.trunc(raw)));
+}
+
+function computePreheatPercentFallback(thresholdPercent, targetPercent) {
+  const hi = Math.min(99, Math.max(1, Math.trunc(thresholdPercent)));
+  const lo = Math.min(hi - 1, Math.max(1, Math.trunc(targetPercent)));
+  if (hi - lo < 12) return null;
+  const candidate = Math.max(lo + 10, hi - 12);
+  return candidate < hi ? candidate : null;
+}
+
 async function handleTurn(ctx, ev) {
   const cfg = ctx.getConfig();
-  if (!cfg.enabled) return;
+  if (!cfg || !cfg.enabled) return;
   if (!ev || typeof ev.sessionId !== 'string') return;
   if (inFlight.has(ev.sessionId)) return;
 
-  // 事件没带 usage 或 usage 的 tokens/percent 为空（Pi compaction 后尚未有新一轮有效用量时
-  // 会返回 null）→ 尝试问会话池要实时读数
   let usage = ev.contextUsage;
   if (
     (!usage || typeof usage.contextWindow !== 'number' || usage.contextWindow <= 0 || usableTokens(usage) === null) &&
@@ -127,8 +168,6 @@ async function handleTurn(ctx, ev) {
   if (!usage || typeof usage.contextWindow !== 'number' || !(usage.contextWindow > 0)) return;
 
   const tokensNow = usableTokens(usage);
-  const percentKnown = usablePercent(usage) ?? (tokensNow === null ? null : (tokensNow / usage.contextWindow) * 100);
-  if (percentKnown !== null && percentKnown < cfg.thresholdPercent) return;
 
   inFlight.add(ev.sessionId);
   const startedAt = Date.now();
@@ -149,6 +188,108 @@ async function handleTurn(ctx, ev) {
   }
 }
 
+async function callSummaryModelWithTimeout(ctx, { model, prompt, timeoutMs, maxRetries }) {
+  let attempts = 0;
+  let lastError;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    attempts += 1;
+    const ac = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort(new Error(`摘要小模型超时（>${timeoutMs}ms）`));
+    }, timeoutMs);
+    try {
+      const res = await ctx.complete({
+        model,
+        system: SYSTEM_PROMPT,
+        prompt,
+        signal: ac.signal,
+      });
+      const text = typeof res?.text === 'string' ? res.text.trim() : '';
+      if (text !== '') {
+        return { ok: true, text, attempts };
+      }
+      lastError = '模型返回空摘要';
+    } catch (err) {
+      lastError = timedOut ? `摘要模型超时（>${timeoutMs}ms）` : errorText(err);
+      // 明确超时后立即降级到本地账本，不再反复重试拖延耗时
+      if (timedOut) break;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (attempt < maxRetries) await sleep(50 * (attempt + 1));
+  }
+  return { ok: false, attempts, error: lastError };
+}
+
+/**
+ * 静默期后台预热（仅写内存缓存，绝不调用 appendCompaction 或 context_edit，不破 Prompt Cache）。
+ */
+async function maybePreheatSummary(ctx, ev, cfg, entries, tokensBefore, contextWindow, thresholdPercent, targetPercent) {
+  const model = typeof cfg.summaryModel === 'string' ? cfg.summaryModel.trim() : '';
+  if (model === '') return;
+  if (preheatInFlight.has(ev.sessionId)) return;
+
+  const preheatPercent =
+    typeof ctx.contextLedger?.computePreheatPercent === 'function'
+      ? ctx.contextLedger.computePreheatPercent(thresholdPercent, targetPercent)
+      : computePreheatPercentFallback(thresholdPercent, targetPercent);
+  if (preheatPercent === null) return;
+
+  const percent = (tokensBefore / contextWindow) * 100;
+  if (percent < preheatPercent || percent >= thresholdPercent) return;
+
+  const keepTurns = Math.max(MIN_KEEP_TURNS, Math.trunc(Number(cfg.keepTurns) || MIN_KEEP_TURNS));
+  const previewPlan = planSawtoothWithFallback(ctx, {
+    entries,
+    tokensBefore,
+    contextWindow,
+    thresholdPercent,
+    targetPercent,
+    keepTurns,
+    force: true,
+  });
+  if (!previewPlan || !previewPlan.range || previewPlan.range.toSummarize.length === 0) return;
+
+  const toSummarize = previewPlan.range.toSummarize;
+  const fp = fingerprintEntries(toSummarize);
+  const existing = getPreheat(ev.sessionId);
+  if (existing && existing.model === model && existing.fingerprint === fp) return;
+
+  const serialized = serializeForSummary(toSummarize);
+  if (serialized.trim() === '') return;
+
+  preheatInFlight.add(ev.sessionId);
+  try {
+    const scanned =
+      typeof ctx.pii.scanAsync === 'function'
+        ? await ctx.pii.scanAsync(serialized)
+        : ctx.pii.scan(serialized);
+    const prompt = buildModelPrompt(scanned.text);
+    const res = await callSummaryModelWithTimeout(ctx, {
+      model,
+      prompt,
+      timeoutMs: resolveSummaryTimeoutMs(cfg),
+      maxRetries: 0,
+    });
+    if (res.ok && !ctx.sessions.isBusy(ev.sessionId)) {
+      setPreheat(ev.sessionId, {
+        model,
+        fingerprint: fp,
+        lastEntryId: toSummarize[toSummarize.length - 1]?.id ?? '',
+        summarizedCount: toSummarize.length,
+        text: res.text,
+        createdAt: Date.now(),
+      });
+    }
+  } catch {
+    // 预热失败静默忽略，不影响主对话与后续高水位正常流程
+  } finally {
+    preheatInFlight.delete(ev.sessionId);
+  }
+}
+
 async function runDigest(ctx, ev, cfg, startedAt, usage) {
   if (ctx.sessions.isBusy(ev.sessionId)) return;
   const entries = ctx.sessions.snapshotContext(ev.sessionId);
@@ -157,96 +298,115 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
   const contextWindow = usage.contextWindow;
   const allChars = sumChars(entries);
   const usageTokens = usableTokens(usage);
-  // 没有真实 usage 时按 snapshot 字符数保守估算（见 FALLBACK_CHARS_PER_TOKEN 注释）
   const tokensBefore = Math.max(1, Math.round(usageTokens ?? Math.ceil(allChars / FALLBACK_CHARS_PER_TOKEN)));
   const percent = (tokensBefore / contextWindow) * 100;
-  if (percent < cfg.thresholdPercent) return;
 
+  const thresholdPercent = resolveThresholdPercent(cfg);
+  const targetPercent = resolveTargetPercent(cfg, thresholdPercent);
   const keepTurns = Math.max(MIN_KEEP_TURNS, Math.trunc(Number(cfg.keepTurns) || MIN_KEEP_TURNS));
-  const tokensPerChar = Math.max(0.0001, tokensBefore / Math.max(1, allChars));
-  const thresholdTokens = (contextWindow * cfg.thresholdPercent) / 100;
-  const softTargetTokens = Math.min(
-    contextWindow * SOFT_TARGET_MAX_RATIO,
-    Math.max(contextWindow * SOFT_TARGET_MIN_RATIO, thresholdTokens * SOFT_TARGET_OF_THRESHOLD),
-  );
-  const hardCapTokens = contextWindow * HARD_CAP_RATIO;
 
-  const userIdx = userTurnIndexes(entries);
-  let cutPos = userIdx.length - keepTurns;
-  let range = cutPos > 0 ? selectSummarizeRangeAt(entries, userIdx[cutPos]) : null;
-
-  /*
-   * 选择切点 + 折叠方案：
-   * - 默认保留最近 keepTurns 轮；
-   * - 先折叠保留轮里较早的工具输出；
-   * - 若折叠后估算仍高于窗口 60%，继续把更近的轮次划入摘要范围（至少保留最后 1 轮），
-   *   避免「保留 10 轮本身就占满上下文」导致摘要只省 1~2%。
-   */
-  let keptEntries = range ? range.kept : entries;
-  let foldPlan = { edits: [], charsSaved: 0 };
-  for (;;) {
-    keptEntries = range ? range.kept : entries;
-    const keptChars = sumChars(keptEntries);
-    // 摘要最多替换掉被摘要条目的原文长度（小会话里不要把 MAX_SUMMARY_CHARS 当成凭空增加的大文本）
-    const summaryCharsEst = range
-      ? Math.min(MAX_SUMMARY_CHARS, sumChars(range.toSummarize))
-      : 0;
-    const targetKeptChars = Math.max(0, softTargetTokens / tokensPerChar - summaryCharsEst);
-    foldPlan = planToolResultFolds(keptEntries, { targetChars: targetKeptChars });
-    const afterChars = Math.max(0, keptChars - foldPlan.charsSaved) + summaryCharsEst;
-    const afterTokens = afterChars * tokensPerChar;
-    if (afterTokens <= hardCapTokens || range === null || cutPos >= userIdx.length - 1) break;
-    cutPos += 1;
-    range = selectSummarizeRangeAt(entries, userIdx[cutPos]);
+  // 纯水位锯齿波：未达到高水位时严格静默（Append-Only，100% 保护 Prompt Cache）
+  if (percent < thresholdPercent) {
+    // 可选后台预热：仅算进内存，绝不写回会话
+    void maybePreheatSummary(ctx, ev, cfg, entries, tokensBefore, contextWindow, thresholdPercent, targetPercent);
+    return;
   }
-  if (range === null && foldPlan.edits.length === 0) return;
 
+  const plan = planSawtoothWithFallback(ctx, {
+    entries,
+    tokensBefore,
+    contextWindow,
+    thresholdPercent,
+    targetPercent,
+    keepTurns,
+  });
+  if (plan === null) return;
+
+  const range = plan.range;
   const toSummarize = range ? range.toSummarize : [];
-  keptEntries = range ? range.kept : entries;
+  const keptEntries = range ? range.kept : entries;
   const keptChars = sumChars(keptEntries);
   const maxRetries = Math.max(0, Math.trunc(Number(cfg.maxRetries) || 0));
+  const timeoutMs = resolveSummaryTimeoutMs(cfg);
+
   let summary = '';
   let mode = 'extractive';
   let usedModel;
   let attempts = 0;
   let lastError;
+  let preheatedHit = false;
+  let archiveId;
 
   if (toSummarize.length > 0) {
-    // 1) 摘要：配置了小模型就先走模型（失败按 maxRetries 重试），否则/最终失败走确定性抽取
-    const serialized = serializeForSummary(toSummarize);
+    // 先把待摘要原文归档，让状态账本的「归档索引」直接带上本次 archiveId
+    archiveId = await safeArchive(ctx, ev, toSummarize);
+
+    let modelNotes;
     const model = typeof cfg.summaryModel === 'string' ? cfg.summaryModel.trim() : '';
-    if (model !== '' && serialized.trim() !== '') {
-      const scanned =
-        typeof ctx.pii.scanAsync === 'function'
-          ? await ctx.pii.scanAsync(serialized)
-          : ctx.pii.scan(serialized);
-      const prompt = buildModelPrompt(scanned.text);
-      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-        attempts += 1;
-        try {
-          const res = await ctx.complete({ model, system: SYSTEM_PROMPT, prompt });
-          const text = typeof res?.text === 'string' ? res.text.trim() : '';
-          if (text !== '') {
-            summary = text;
+    if (model !== '') {
+      const fp = fingerprintEntries(toSummarize);
+      const cached = getPreheat(ev.sessionId);
+      // 命中策略：精确指纹匹配，或预热切片是本次待摘要的稳定前缀（>=70% 覆盖），增量部分交给本地账本毫秒补齐
+      const prefixMatched =
+        cached !== null &&
+        cached.model === model &&
+        (cached.fingerprint === fp ||
+          (cached.summarizedCount > 0 &&
+            cached.summarizedCount <= toSummarize.length &&
+            cached.summarizedCount / toSummarize.length >= 0.7 &&
+            fingerprintEntries(toSummarize.slice(0, cached.summarizedCount)) === cached.fingerprint));
+      if (prefixMatched) {
+        modelNotes = cached.text;
+        mode = 'model';
+        usedModel = model;
+        preheatedHit = true;
+        preheatCache.delete(ev.sessionId);
+      } else {
+        const serialized = serializeForSummary(toSummarize);
+        if (serialized.trim() !== '') {
+          const scanned =
+            typeof ctx.pii.scanAsync === 'function'
+              ? await ctx.pii.scanAsync(serialized)
+              : ctx.pii.scan(serialized);
+          const prompt = buildModelPrompt(scanned.text);
+          const res = await callSummaryModelWithTimeout(ctx, {
+            model,
+            prompt,
+            timeoutMs,
+            maxRetries,
+          });
+          attempts = res.attempts;
+          if (res.ok) {
+            modelNotes = res.text;
             mode = 'model';
             usedModel = model;
-            break;
+          } else {
+            lastError = res.error;
           }
-          lastError = '模型返回空摘要';
-        } catch (err) {
-          lastError = errorText(err);
         }
-        if (attempt < maxRetries) await sleep(50 * (attempt + 1));
       }
     }
-    if (summary === '') {
-      summary = extractSummary(toSummarize);
-      mode = 'extractive';
-      usedModel = undefined;
-    }
-    summary = truncate(summary, MAX_SUMMARY_CHARS);
 
-    // 2) 写回前再次确认会话空闲（模型调用期间用户可能发了新一轮）
+    // 统一产出 5 分区锚定状态账本：客观事实（目标/Todos/文件命令/归档）本地直出，小模型结论并入决策区
+    const todos =
+      typeof ctx.contextLedger?.readSessionTodos === 'function'
+        ? ctx.contextLedger.readSessionTodos(ev.sessionId) ?? undefined
+        : undefined;
+    if (typeof ctx.contextLedger?.buildSummary === 'function') {
+      summary = ctx.contextLedger.buildSummary({
+        entries: toSummarize,
+        ...(todos === undefined ? {} : { todos }),
+        ...(modelNotes === undefined ? {} : { modelNotes }),
+        ...(archiveId === undefined ? {} : { archiveId }),
+        maxChars: MAX_SUMMARY_CHARS,
+      });
+    } else if (modelNotes !== undefined) {
+      summary = truncate(modelNotes, MAX_SUMMARY_CHARS);
+    } else {
+      summary = truncate(extractSummary(toSummarize), MAX_SUMMARY_CHARS);
+    }
+
+    // 写回前再次确认会话空闲（模型调用期间用户可能发了新一轮）
     if (ctx.sessions.isBusy(ev.sessionId)) {
       ctx.appendLog({
         at: isoNow(),
@@ -261,13 +421,6 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
       return;
     }
 
-    // 用实际摘要长度重新计算折叠方案，尽量把估算压到 softTarget 以内；
-    // 若最近保留的工具输出本身仍把上下文顶过硬上限（60% 窗口），继续折叠最旧的受保护工具输出
-    const targetKeptChars = Math.max(0, softTargetTokens / tokensPerChar - summary.length);
-    const hardKeptChars = Math.max(0, hardCapTokens / tokensPerChar - summary.length);
-    foldPlan = planToolResultFolds(keptEntries, { targetChars: targetKeptChars, hardChars: hardKeptChars });
-
-    // 3) 写进引擎会话（compaction 条目）：后续所有轮都按「摘要 + 最近保留轮」构造上下文
     const applied = await ctx.sessions.appendCompaction(ev.sessionId, {
       summary,
       firstKeptEntryId: range.firstKeptEntryId,
@@ -276,7 +429,9 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
         source: 'context-digest',
         mode,
         model: usedModel ?? null,
+        preheated: preheatedHit,
         keptTurns: keepTurns,
+        targetPercent,
         summarizedEntries: toSummarize.length,
         at: isoNow(),
       },
@@ -295,14 +450,17 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
       });
       return;
     }
+    preheatCache.delete(ev.sessionId);
   }
 
-  // 3.5) 保留轮里的工具输出用短占位折叠（只改模型上下文投影，不改原始转录）。
-  // 只剩折叠路径（没有可摘要旧轮次）时也要守住硬上限，必要时折叠最近工具输出。
+  // 根据最终实际摘要长度重算折叠计划，一次性把保留轮工具输出压回目标低水位
+  const targetKeptChars = Math.max(0, plan.targetTokens / plan.tokensPerChar - summary.length);
+  const hardKeptChars = Math.max(0, plan.hardCapTokens / plan.tokensPerChar - summary.length);
   const foldFinal =
-    toSummarize.length > 0
-      ? foldPlan
-      : planToolResultFolds(keptEntries, { targetChars: 0, hardChars: Math.max(0, hardCapTokens / tokensPerChar) });
+    typeof ctx.contextLedger?.planToolFolds === 'function'
+      ? ctx.contextLedger.planToolFolds(keptEntries, { targetChars: targetKeptChars, hardChars: hardKeptChars })
+      : planToolResultFoldsFallback(keptEntries, { targetChars: targetKeptChars, hardChars: hardKeptChars });
+
   let foldedToolResults = 0;
   let foldedCharsSaved = 0;
   if (foldFinal.edits.length > 0 && typeof ctx.sessions.compactContextEntries === 'function') {
@@ -319,17 +477,16 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
     }
   }
 
-  // 4) 记忆联动：原文归档到 memory/archive，摘要写成 kind=summary 片段（带归档指针）
-  let archiveId;
   let fragment;
   if (toSummarize.length > 0) {
-    archiveId = await safeArchive(ctx, ev, toSummarize);
     fragment = await safeWriteSummary(ctx, ev, summary, archiveId);
   }
 
-  // 5) 压缩比（估算：按字符占比折算 tokens；keptChars 已扣除折叠掉的工具输出）
   const keptCharsAfter = Math.max(0, keptChars - foldedCharsSaved);
-  const tokensAfter = estimateAfterTokens(tokensBefore, Math.max(1, allChars), keptCharsAfter, summary.length);
+  const tokensAfter =
+    typeof ctx.contextLedger?.estimateAfterTokens === 'function'
+      ? ctx.contextLedger.estimateAfterTokens(tokensBefore, Math.max(1, allChars), keptCharsAfter, summary.length)
+      : fallbackEstimateAfterTokens(tokensBefore, Math.max(1, allChars), keptCharsAfter, summary.length);
   const ratio = tokensBefore / Math.max(1, tokensAfter);
   const savedPercent = Math.max(0, Math.round((1 - tokensAfter / tokensBefore) * 100));
 
@@ -354,11 +511,70 @@ async function runDigest(ctx, ev, cfg, startedAt, usage) {
     ...(foldedCharsSaved > 0 ? { foldedCharsSaved } : {}),
     ...(archiveId === undefined ? {} : { archiveId }),
     ...(fragment === undefined ? {} : { summaryId: fragment.id }),
-    ...(lastError !== undefined && mode !== 'model' && hasCompaction ? { error: `模型摘要失败，已回退抽取：${lastError}` } : {}),
+    ...(lastError !== undefined && mode !== 'model' && hasCompaction
+      ? { error: `模型摘要失败，已回退本地账本：${lastError}` }
+      : {}),
   });
 }
 
-function buildFoldPlaceholder(entry) {
+/* ------------------------------------------------------------------ */
+/* 老版本宿主兼容兜底（ctx.contextLedger 缺省时使用）                    */
+/* ------------------------------------------------------------------ */
+
+function planSawtoothWithFallback(ctx, input) {
+  if (typeof ctx.contextLedger?.planSawtooth === 'function') {
+    return ctx.contextLedger.planSawtooth({ ...input, maxSummaryChars: MAX_SUMMARY_CHARS });
+  }
+  const { entries, contextWindow, thresholdPercent, targetPercent, keepTurns, force } = input;
+  if (!Array.isArray(entries) || entries.length === 0 || !(contextWindow > 0)) return null;
+  const allChars = Math.max(1, sumChars(entries));
+  const tokensBefore = Math.max(1, Math.round(input.tokensBefore));
+  const percent = (tokensBefore / contextWindow) * 100;
+  if (force !== true && percent < thresholdPercent) return null;
+
+  const safeTarget = Math.min(Math.max(5, targetPercent), Math.max(5, thresholdPercent - 1));
+  const targetTokens = (contextWindow * safeTarget) / 100;
+  const hardCapTokens = Math.min(
+    contextWindow * 0.65,
+    Math.max(targetTokens * 1.35, (contextWindow * Math.max(safeTarget, thresholdPercent - 10)) / 100),
+  );
+  const tokensPerChar = Math.max(0.0001, tokensBefore / allChars);
+  const userIdx = userTurnIndexes(entries);
+  const turns = userIdx.length;
+
+  let cutPos = turns > 1 ? Math.max(1, turns - keepTurns) : -1;
+  let range = cutPos > 0 && cutPos < turns ? selectSummarizeRangeAt(entries, userIdx[cutPos]) : null;
+  let foldPlan = { edits: [], charsSaved: 0 };
+  let estimatedTokensAfter = tokensBefore;
+
+  for (;;) {
+    const keptEntries = range ? range.kept : entries;
+    const keptChars = sumChars(keptEntries);
+    const summaryCharsEst = range ? Math.min(MAX_SUMMARY_CHARS, Math.ceil(sumChars(range.toSummarize) * 0.25)) : 0;
+    const targetKeptChars = Math.max(0, targetTokens / tokensPerChar - summaryCharsEst);
+    const hardKeptChars = Math.max(0, hardCapTokens / tokensPerChar - summaryCharsEst);
+    foldPlan = planToolResultFoldsFallback(keptEntries, { targetChars: targetKeptChars, hardChars: hardKeptChars });
+    const keptAfter = Math.max(0, keptChars - foldPlan.charsSaved);
+    estimatedTokensAfter = fallbackEstimateAfterTokens(tokensBefore, allChars, keptAfter, summaryCharsEst);
+    if (estimatedTokensAfter <= targetTokens || range === null || cutPos >= turns - 1) break;
+    cutPos += 1;
+    range = selectSummarizeRangeAt(entries, userIdx[cutPos]);
+  }
+  if (range === null && foldPlan.edits.length === 0) return null;
+  return {
+    range,
+    foldPlan,
+    tokensBefore,
+    allChars,
+    tokensPerChar,
+    targetTokens,
+    hardCapTokens,
+    estimatedTokensAfter,
+    keepTurns,
+  };
+}
+
+function buildFoldPlaceholderFallback(entry) {
   if (!entry || entry.role !== 'toolResult' || typeof entry.text !== 'string') return null;
   if (entry.id === undefined || entry.text.length <= MIN_FOLD_CHARS) return null;
   const original = entry.text;
@@ -374,15 +590,7 @@ function buildFoldPlaceholder(entry) {
   return placeholder.length < original.length ? placeholder : null;
 }
 
-/**
- * 保留轮里的工具输出折叠方案：
- * 1) 先折叠最近 KEEP_FULL_TOOL_TURNS 轮之前的工具输出（原有行为）；
- * 2) 若估算仍超过 targetChars，再从较旧的保留轮工具输出开始继续折叠，
- *    通常保留最近 KEEP_RECENT_TOOL_RESULTS 条大工具输出原文，便于继续手头工作；
- * 3) 若折叠后仍超过 hardChars（硬上限），从最旧的受保护工具输出继续折叠，直到压回硬上限
- *    （单个最新输出就超限时也会被折叠，避免下一轮直接 context_length_exceeded）。
- */
-function planToolResultFolds(kept, options = {}) {
+function planToolResultFoldsFallback(kept, options = {}) {
   const targetChars = Number.isFinite(options.targetChars) ? Math.max(0, options.targetChars) : Infinity;
   const hardChars = Number.isFinite(options.hardChars) ? Math.max(0, options.hardChars) : Infinity;
   const userIdx = userTurnIndexes(kept);
@@ -392,7 +600,7 @@ function planToolResultFolds(kept, options = {}) {
   const candidates = [];
   for (let i = 0; i < kept.length; i += 1) {
     const entry = kept[i];
-    const placeholder = buildFoldPlaceholder(entry);
+    const placeholder = buildFoldPlaceholderFallback(entry);
     if (placeholder === null) continue;
     candidates.push({
       index: i,
@@ -420,7 +628,6 @@ function planToolResultFolds(kept, options = {}) {
     charsSaved += c.saved;
   }
 
-  // 高压兜底：仍高于硬上限时，连最近的受保护工具输出也按从旧到新继续折叠
   const protectedRecent = remaining.slice(Math.max(0, remaining.length - KEEP_RECENT_TOOL_RESULTS));
   for (const c of protectedRecent) {
     if (keptChars - charsSaved <= hardChars) break;
