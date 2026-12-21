@@ -1,0 +1,12 @@
+{
+  "name": "workbench-plugin-browser-automation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Workbench plugin: zero-dependency CDP browser automation across local and remote host-core loopback tunnels",
+  "license": "MIT",
+  "keywords": ["workbench-plugin", "tool", "browser-automation", "cdp", "testing"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

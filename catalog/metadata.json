@@ -7,6 +7,14 @@
     "repository": ""
   },
   "plugins": {
+    "browser-automation": {
+      "name": "轻量网页自动化",
+      "nameEn": "Browser Automation",
+      "description": "零依赖原生 CDP 网页自动化插件，支持控制机本机与远程 host-core 回环隧道测试、@eN 压缩快照、内置自动化 Skill 与按需轻量实时预览。",
+      "descriptionEn": "Zero-dependency native CDP browser automation across local and remote host-core loopback tunnels with @eN snapshots, built-in SOP skills, and lease-based live preview.",
+      "tags": ["browser", "automation", "cdp", "testing", "skills"],
+      "license": "MIT"
+    },
     "context-digest": {
       "name": "上下文摘要",
       "nameEn": "Context Digest",

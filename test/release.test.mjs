@@ -419,7 +419,7 @@ test('本地预览 HTTP 源完整闭环：plugins.json → releaseManifest → .
   const catalogRes = await fetch(running.catalogUrl);
   assert.equal(catalogRes.status, 200);
   const index = validateCatalogIndex(await catalogRes.json());
-  assert.deepEqual(index.plugins.map(p => p.id), ['context-digest', 'session-todos']);
+  assert.deepEqual(index.plugins.map(p => p.id), ['browser-automation', 'context-digest', 'session-todos']);
 
   for (const entry of index.plugins) {
     const manifestRes = await fetch(entry.releaseManifest);
@@ -434,5 +434,9 @@ test('本地预览 HTTP 源完整闭环：plugins.json → releaseManifest → .
     extractTarGz(archiveBuf, targetPluginDir, { expectedSha256: releaseManifest.archive.sha256 });
     const parsed = readPlugin(installDir, entry.id);
     assert.equal(parsed.version, entry.version);
+    if (entry.id === 'browser-automation') {
+      assert.equal(parsed.contributes.skills.length, 3);
+      assert.equal(entry.contributes.skillCount, 3);
+    }
   }
 });

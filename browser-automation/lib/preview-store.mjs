@@ -1,0 +1,135 @@
+/**
+ * 版本化实时预览帧存储（P1-3）：
+ * - 目录：`<WB_ROOT>/plugin-state/browser-automation/sessions/<sessionId>/`；
+ * - 发布协议：先原子写不可变 `frame-<instanceId>-<frameSeq>.jpg`，再原子替换 `state.json`
+ *   作为唯一发布点，避免前端两个 HTTP 请求读到旧图配新状态；
+ * - 仅保留当前与上一帧，自动回收更早的旧帧，停采或销毁时清理预览目录。
+ */
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { PLUGIN_ID } from './config.mjs';
+
+function writeAtomicSync(file, data, mode = 0o600) {
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    writeFileSync(tmp, data, { flag: 'wx', mode });
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        renameSync(tmp, file);
+        renamed = true;
+        return;
+      } catch (err) {
+        const code = err?.code;
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(code) || attempt === 4) throw err;
+        const until = Date.now() + (attempt + 1) * 2;
+        while (Date.now() < until) { /* short backoff */ }
+      }
+    }
+  } finally {
+    if (!renamed) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function previewSessionDir(dataDir, sessionId) {
+  return join(resolve(dataDir), 'plugin-state', PLUGIN_ID, 'sessions', sessionId);
+}
+
+export function createPreviewStore(dataDir, sessionId, instanceId) {
+  const dir = previewSessionDir(dataDir, sessionId);
+  let frameSeq = 0;
+  let lastFrameFile = null;
+  let prevFrameFile = null;
+  let closed = false;
+
+  function ensureDir() {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  function pruneOldFrames() {
+    if (!existsSync(dir)) return;
+    const keep = new Set([lastFrameFile, prevFrameFile].filter(Boolean));
+    try {
+      for (const name of readdirSync(dir)) {
+        if (!name.startsWith('frame-') || !name.endsWith('.jpg')) continue;
+        if (keep.has(name)) continue;
+        try {
+          unlinkSync(join(dir, name));
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    get frameSeq() {
+      return frameSeq;
+    },
+    get frameFile() {
+      return lastFrameFile;
+    },
+
+    publishFrameAndState(jpegBuffer, statePayload) {
+      if (closed) return null;
+      ensureDir();
+      const nextSeq = frameSeq + 1;
+      const frameFile = `frame-${instanceId}-${nextSeq}.jpg`;
+      // 1) 先原子写不可变帧文件，失败绝不推进 state.json
+      writeAtomicSync(join(dir, frameFile), jpegBuffer, 0o600);
+      // 2) 再原子替换 state.json 作为唯一发布点
+      frameSeq = nextSeq;
+      prevFrameFile = lastFrameFile;
+      lastFrameFile = frameFile;
+      const fullState = {
+        ...statePayload,
+        sessionId,
+        instanceId,
+        frameSeq,
+        frameFile,
+        updatedAt: new Date().toISOString(),
+      };
+      writeAtomicSync(join(dir, 'state.json'), JSON.stringify(fullState), 0o600);
+      pruneOldFrames();
+      return { frameSeq, frameFile };
+    },
+
+    publishStateOnly(statePayload) {
+      if (closed) return;
+      ensureDir();
+      const fullState = {
+        ...statePayload,
+        sessionId,
+        instanceId,
+        frameSeq,
+        frameFile: lastFrameFile,
+        updatedAt: new Date().toISOString(),
+      };
+      writeAtomicSync(join(dir, 'state.json'), JSON.stringify(fullState), 0o600);
+    },
+
+    clearFrames() {
+      lastFrameFile = null;
+      prevFrameFile = null;
+      pruneOldFrames();
+    },
+
+    cleanup() {
+      closed = true;
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    },
+  };
+}

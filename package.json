@@ -10,6 +10,7 @@
     "test": "node --test \"test/*.test.mjs\" \"*/test/*.test.mjs\"",
     "check": "npm run validate && npm test",
     "check:host": "node --test test/workbench.integration.mjs",
+    "e2e:browser": "node --test browser-automation/test/browser.e2e.mjs",
     "release:plan": "node scripts/release.mjs plan",
     "release:pack": "node scripts/release.mjs pack",
     "release:verify": "node scripts/release.mjs verify",
