@@ -17,6 +17,12 @@
 - `sharedProfileAcrossProjects`（默认 `false`）：仅在同一宿主内跨项目复用登录态（不跨宿主）；
 - `executablePath` / `idleTimeoutSec` / `viewportWidth` / `viewportHeight` / `snapshotMaxBytes` / `previewMaxWidth` / `previewQuality`。
 
+## 会话与进程退出
+
+仅加载扩展或创建 Pi 会话不会注册进程信号监听。首个浏览器就绪后，同一 AI 核心内的所有会话和扩展副本共享一对 `SIGTERM` / `SIGINT` 监听。最后一个浏览器关闭时移除这对监听；收到任一退出信号时也会同时解绑并触发清理。会话正常释放仍走 `onSessionDispose` / `session_shutdown`，不影响其他会话。
+
+若旧版已报 `MaxListenersExceededWarning`，请更新整个插件（包括 `lib/`），重载插件并刷新页面。等运行中的任务结束后重启 AI 核心，清除旧扩展在原进程中留下的监听。无需调整 Node 的监听上限。
+
 ## 测试
 
 ```bash
