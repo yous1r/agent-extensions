@@ -367,6 +367,11 @@ test('Profile 隔离（POSIX 大小写 + 宿主隔离）、并发目录锁、版
   const jpgs = readdirSync(prevDir).filter(f => f.endsWith('.jpg')).sort();
   // 保留最近 8 帧，避免客户端读 state.json 后取帧期间被新帧回收（404 闪烁）
   assert.deepEqual(jpgs, ['frame-inst1-1.jpg', 'frame-inst1-2.jpg', 'frame-inst1-3.jpg']);
+  // 与上一帧字节完全相同的静止画面不推进帧号，只刷新元数据
+  const dup = store.publishFrameAndState(Buffer.from([0xff, 0xd8, 3]), { active: true });
+  assert.equal(dup, null);
+  assert.equal(store.frameSeq, 3);
+  assert.equal(store.frameFile, 'frame-inst1-3.jpg');
   // 继续发布到超过 8 帧后，只保留最新 8 帧
   for (let seq = 4; seq <= 12; seq += 1) {
     store.publishFrameAndState(Buffer.from([0xff, 0xd8, seq]), { active: true });

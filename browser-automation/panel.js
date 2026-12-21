@@ -9,8 +9,9 @@
  *      维护短期观看租约（每 2s 续租），由后端按需启停 CDP Screencast；
  *   2) 每 700ms 轮询 `state.json`，仅当 `instanceId + frameSeq` 变化时用
  *      `window.workbench.apiBlob(...)` 拉取不可变 `frame-<instanceId>-<frameSeq>.jpg` 转 Blob URL；
- * - 固定 DOM 骨架与持久 `<img>` 节点：元数据变化不销毁图像节点，新帧先预加载再替换 src，
- *   避免每 700ms 重建 DOM 导致画面闪烁；
+ * - 固定 DOM 骨架与双缓冲持久 `<img>` 图层：元数据变化不销毁图像节点；新帧先预加载再写入
+ *   非前台图层并原子切换前台层级，旧帧始终垫底，杜绝换帧空白闪烁；
+ * - 手动刷新直接触发一次状态/帧拉取，不拆观看租约、不打断 Screencast；
  * - 实例切换作废旧租约并清屏重申；切会话、隐藏、暂停或卸载立即停止轮询、取消在途请求、
  *   释放租约与 Blob URL；
  * - 操作按钮全采用纯 SVG 图标 + title / aria-label（无文字按钮）。
@@ -71,24 +72,31 @@ function BrowserPreviewPanel(props) {
   const [docVisible, setDocVisible] = createSignal(document.visibilityState === 'visible');
   const [paused, setPaused] = createSignal(false);
   const [state, setState] = createSignal(null);
-  const [frameUrl, setFrameUrl] = createSignal(null);
+  const [frameUrls, setFrameUrls] = createSignal([null, null]);
+  const [frontSlot, setFrontSlot] = createSignal(0);
   const [errorText, setErrorText] = createSignal('');
-  const [refreshTick, setRefreshTick] = createSignal(0);
 
-  let currentObjectUrl = null;
   let renderedKey = '';
+  let frameGeneration = 0;
   let panelDisposed = false;
+  let requestPoll = null;
+  const liveUrls = new Set();
   const staleTimers = new Set();
 
-  function scheduleRevoke(url, delayMs = 800) {
+  function createLiveUrl(blob) {
+    const url = URL.createObjectURL(blob);
+    liveUrls.add(url);
+    return url;
+  }
+
+  function releaseUrl(url, delayMs = 0) {
     if (!url) return;
     const revoke = () => {
-      if (url && url !== currentObjectUrl) {
-        try {
-          URL.revokeObjectURL(url);
-        } catch {
-          // ignore
-        }
+      if (!liveUrls.delete(url)) return;
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
       }
     };
     if (delayMs <= 0) {
@@ -104,12 +112,12 @@ function BrowserPreviewPanel(props) {
 
   function clearFrameUrl() {
     renderedKey = '';
-    setFrameUrl(null);
+    frameGeneration += 1;
+    setFrameUrls([null, null]);
+    setFrontSlot(0);
     for (const timer of staleTimers) clearTimeout(timer);
     staleTimers.clear();
-    const old = currentObjectUrl;
-    currentObjectUrl = null;
-    if (old) scheduleRevoke(old, 0);
+    for (const url of [...liveUrls]) releaseUrl(url, 0);
   }
 
   function setFrameBlob(blob, key, isStale) {
@@ -117,21 +125,32 @@ function BrowserPreviewPanel(props) {
       clearFrameUrl();
       return;
     }
-    const nextUrl = URL.createObjectURL(blob);
+    const generation = frameGeneration;
+    const nextUrl = createLiveUrl(blob);
     const preload = new Image();
     preload.onload = () => {
-      if (panelDisposed || (isStale && isStale()) || renderedKey === key) {
-        URL.revokeObjectURL(nextUrl);
+      if (
+        panelDisposed ||
+        generation !== frameGeneration ||
+        (isStale && isStale()) ||
+        renderedKey === key
+      ) {
+        releaseUrl(nextUrl);
         return;
       }
-      const prev = currentObjectUrl;
-      currentObjectUrl = nextUrl;
+      const urls = [...frameUrls()];
+      const front = frontSlot();
+      // 优先写第一个空图层，否则写到非前台图层：新帧加载期间由旧前台图层完全遮盖
+      const target = !urls[front] ? front : front === 0 ? 1 : 0;
+      const replaced = urls[target];
+      urls[target] = nextUrl;
       renderedKey = key;
-      setFrameUrl(nextUrl);
-      if (prev) scheduleRevoke(prev, 800);
+      setFrameUrls(urls);
+      setFrontSlot(target);
+      if (replaced) releaseUrl(replaced, 1200);
     };
     preload.onerror = () => {
-      URL.revokeObjectURL(nextUrl);
+      releaseUrl(nextUrl);
     };
     preload.src = nextUrl;
   }
@@ -147,17 +166,19 @@ function BrowserPreviewPanel(props) {
     document.addEventListener('visibilitychange', onVis);
     return () => {
       panelDisposed = true;
+      requestPoll = null;
+      frameGeneration += 1;
       document.removeEventListener('visibilitychange', onVis);
       for (const timer of staleTimers) clearTimeout(timer);
       staleTimers.clear();
-      if (currentObjectUrl) {
+      for (const url of [...liveUrls]) {
         try {
-          URL.revokeObjectURL(currentObjectUrl);
+          URL.revokeObjectURL(url);
         } catch {
           // ignore
         }
-        currentObjectUrl = null;
       }
+      liveUrls.clear();
     };
   });
 
@@ -165,7 +186,6 @@ function BrowserPreviewPanel(props) {
     () => ({
       sessionId: props.tab?.sessionId || '',
       visible: panelVisible() && docVisible() && !paused(),
-      tick: refreshTick(),
     }),
     ({ sessionId, visible }) => {
       if (!sessionId) {
@@ -332,16 +352,22 @@ function BrowserPreviewPanel(props) {
         }
       };
 
+      const triggerPoll = () => {
+        if (!disposed) void pollOnce();
+      };
+
       // 从暂停/隐藏恢复时不强制清掉旧帧，但重新拉一次状态
       void acquireLease(null).then(() => pollOnce());
       pollTimer = window.setInterval(() => void pollOnce(), POLL_MS);
       renewTimer = window.setInterval(() => void renewLease(), RENEW_MS);
+      requestPoll = triggerPoll;
 
       // SolidJS v2：createEffect 副作用阶段无 reactive owner，必须通过 return () => { ... } 返回清理函数
       return () => {
         if (disposed) return;
         disposed = true;
         pollSeq += 1;
+        if (requestPoll === triggerPoll) requestPoll = null;
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
@@ -367,11 +393,17 @@ function BrowserPreviewPanel(props) {
     },
   );
 
+  const frontUrl = () => {
+    const urls = frameUrls();
+    const front = frontSlot();
+    return urls[front] || urls[front === 0 ? 1 : 0] || null;
+  };
+
   const showImage = () => {
     if (AUTOMATED_BROWSER) return false;
     if (!props.tab?.sessionId || paused() || errorText()) return false;
     const s = state();
-    return Boolean(s && s.active && s.livePreview && frameUrl());
+    return Boolean(s && s.active && s.livePreview && frontUrl());
   };
 
   const placeholderText = () => {
@@ -386,11 +418,11 @@ function BrowserPreviewPanel(props) {
     if (!s.livePreview) {
       return '轻量实时预览已关闭。可在「设置 → 插件与扩展 → 网页自动化 → 插件配置」中开启 livePreview。';
     }
-    if (!frameUrl()) return '等待首帧画面…';
+    if (!frontUrl()) return '等待首帧画面…';
     return '';
   };
 
-  // 持久 DOM 骨架：<img> 节点创建一次，只更新 src 属性，避免状态轮询重建节点导致闪屏
+  // 持久 DOM 骨架 + 双缓冲图层：图像节点只创建一次，新旧帧叠放切换，不重建 DOM/不暴露空白帧
   const placeholderEl = h(
     'div',
     {
@@ -404,17 +436,37 @@ function BrowserPreviewPanel(props) {
     () => placeholderText(),
   );
 
-  const imageEl = h('img', {
-    alt: '浏览器实时预览帧',
-    src: () => frameUrl() || undefined,
-    hidden: () => !showImage(),
-    style: {
-      'max-width': '100%',
-      'max-height': '100%',
-      'object-fit': 'contain',
-      'border-radius': '4px',
-    },
-  });
+  const makeFrameLayer = slot =>
+    h('img', {
+      alt: slot === 0 ? '浏览器实时预览帧' : '',
+      'aria-hidden': slot === 1 ? 'true' : undefined,
+      src: () => frameUrls()[slot] || undefined,
+      hidden: () => !frameUrls()[slot] || !showImage(),
+      style: {
+        position: 'absolute',
+        top: '0',
+        left: '0',
+        width: '100%',
+        height: '100%',
+        'object-fit': 'contain',
+        'border-radius': '4px',
+        'pointer-events': 'none',
+        'z-index': 1,
+      },
+    });
+
+  const frameLayer0 = makeFrameLayer(0);
+  const frameLayer1 = makeFrameLayer(1);
+
+  // z-index 单独响应式绑定，避免重建 img/重设 src
+  for (const [slot, el] of [[0, frameLayer0], [1, frameLayer1]]) {
+    createEffect(
+      () => frontSlot() === slot,
+      isFront => {
+        el.style.zIndex = isFront ? '2' : '1';
+      },
+    );
+  }
 
   const metaEl = h(
     'div',
@@ -511,7 +563,7 @@ function BrowserPreviewPanel(props) {
             class: 'icon-btn',
             title: '手动刷新状态',
             'aria-label': '手动刷新状态',
-            onClick: () => setRefreshTick(v => v + 1),
+            onClick: () => requestPoll?.(),
           },
           iconSvg('M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v3h-3'),
         ),
@@ -525,6 +577,7 @@ function BrowserPreviewPanel(props) {
         style: {
           flex: '1',
           'min-height': '160px',
+          position: 'relative',
           display: 'flex',
           'align-items': 'center',
           'justify-content': 'center',
@@ -536,7 +589,22 @@ function BrowserPreviewPanel(props) {
         },
       },
       placeholderEl,
-      imageEl,
+      h(
+        'div',
+        {
+          'aria-hidden': 'true',
+          style: {
+            position: 'absolute',
+            top: '8px',
+            left: '8px',
+            right: '8px',
+            bottom: '8px',
+            'pointer-events': 'none',
+          },
+        },
+        frameLayer0,
+        frameLayer1,
+      ),
     ),
   );
 }
