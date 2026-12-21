@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { buildSafeBrowserEnv } from '../lib/cdp-client.mjs';
+import browserAutomationExtension, { getActiveBrowserManagerCount } from '../extension.mjs';
+import { buildSafeBrowserEnv, launchChromiumBrowser } from '../lib/cdp-client.mjs';
 import { discoverBrowserExecutable } from '../lib/chrome-discovery.mjs';
 import { DEFAULT_CONFIG, clampConfig, configFilePath, readBrowserConfig } from '../lib/config.mjs';
 import { createLocalLoopbackProxy, isLoopbackHost, parseHostPort } from '../lib/local-proxy.mjs';
@@ -1106,4 +1109,154 @@ test('local-proxy（FR-3）：50 次普通 HTTP 隧道归零、建连期断连�
     true,
     'SSE 服务端正常结束流后隧道必须归 0',
   );
+});
+
+test('extension.mjs & cdp-client & session-manager（FR-5）：进程信号监听不线性增长、CDP 连接与 initPage 失败必回收浏览器进程树', async t => {
+  // 1) extension.mjs：反复为 15 个会话注册扩展，SIGTERM/SIGINT 监听数总增量不超过 1 且空闲管理器不滞留
+  const beforeTerm = process.listenerCount('SIGTERM');
+  const beforeInt = process.listenerCount('SIGINT');
+  const shutdownHooks = [];
+
+  for (let i = 0; i < 15; i += 1) {
+    const tools = [];
+    browserAutomationExtension({
+      events: { emit() {} },
+      registerTool(tool) {
+        tools.push(tool.name);
+      },
+      on(eventName, cb) {
+        if (eventName === 'session_shutdown') shutdownHooks.push(cb);
+      },
+    });
+    assert.equal(tools.length, 14);
+  }
+  assert.ok(
+    process.listenerCount('SIGTERM') - beforeTerm <= 1,
+    `SIGTERM 监听数不得随会话数线性增长：before=${beforeTerm}, after=${process.listenerCount('SIGTERM')}`,
+  );
+  assert.ok(
+    process.listenerCount('SIGINT') - beforeInt <= 1,
+    `SIGINT 监听数不得随会话数线性增长：before=${beforeInt}, after=${process.listenerCount('SIGINT')}`,
+  );
+  assert.equal(getActiveBrowserManagerCount(), 0, '无活跃浏览器会话时全局注册表不得滞留 manager 闭包');
+  for (const hook of shutdownHooks) {
+    await hook();
+  }
+  assert.equal(getActiveBrowserManagerCount(), 0);
+
+  // 2) cdp-client.mjs：spawn 成功拿到 wsUrl 后 connectCdpWebSocket 失败时必须强杀进程树且解绑 stderr 监听
+  {
+    const killedPids = [];
+    let fakeStderr = null;
+    let stderrResumed = false;
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.pid = 43210;
+      child.exitCode = null;
+      fakeStderr = new PassThrough();
+      const origResume = fakeStderr.resume.bind(fakeStderr);
+      fakeStderr.resume = () => {
+        stderrResumed = true;
+        return origResume();
+      };
+      child.stderr = fakeStderr;
+      setImmediate(() => {
+        fakeStderr.write('DevTools listening on ws://127.0.0.1:9222/devtools/browser/fake-id\n');
+      });
+      return child;
+    };
+
+    await assert.rejects(
+      () =>
+        launchChromiumBrowser({
+          executablePath: '/mock/chromium',
+          userDataDir: '/tmp/mock-profile',
+          spawnImpl,
+          connectCdpImpl: async () => {
+            throw new Error('模拟 CDP WebSocket 握手超时');
+          },
+          killProcessTreeImpl: async pid => {
+            killedPids.push(pid);
+          },
+        }),
+      /模拟 CDP WebSocket 握手超时/,
+    );
+    assert.deepEqual(killedPids, [43210], 'connectCdpWebSocket 失败后必须立即调用 killProcessTree(child.pid)');
+    assert.equal(fakeStderr.listenerCount('data'), 0, '解析到 wsUrl 后必须解绑启动期 stderr data 监听');
+    assert.equal(stderrResumed, true, '解析到 wsUrl 后必须 resume stderr 管道防止阻塞');
+  }
+
+  // 3) session-manager.mjs：launchBrowserImpl 成功后 initPage() 抛错必须关闭浏览器、代理、清理临时 Profile 并释放锁
+  {
+    const dir = makeTempDir('wb-browser-init-fail-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    let browserClosed = 0;
+    let proxyClosed = 0;
+    let cdpUnsubscribed = 0;
+    let activeCountSeen = 0;
+
+    const mgr = createBrowserSessionManager({
+      discoverBrowserImpl: () => '/mock/chrome',
+      createProxyImpl: async () => ({
+        port: 12345,
+        proxyUrl: 'http://127.0.0.1:12345',
+        close: async () => {
+          proxyClosed += 1;
+        },
+      }),
+      launchBrowserImpl: async () => ({
+        pid: 88888,
+        cdp: {
+          closed: false,
+          send: async method => {
+            if (method === 'Target.getTargets') {
+              throw new Error('模拟 Target.getTargets 初始化失败');
+            }
+            return {};
+          },
+          on: () => () => {
+            cdpUnsubscribed += 1;
+          },
+          onClose: () => () => {
+            cdpUnsubscribed += 1;
+          },
+          close: () => {},
+        },
+        close: async () => {
+          browserClosed += 1;
+        },
+      }),
+      onActiveCountChange: count => {
+        activeCountSeen = count;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        mgr.ensureSession({
+          dataDir: dir,
+          hostId: 'remote-dev',
+          hostOs: 'linux',
+          isLocalHost: false,
+          projectPath: '/workspace/demo',
+          getSessionId: () => 'sess-init-fail',
+          openTunnel: async () => {
+            throw new Error('unused');
+          },
+        }),
+      /模拟 Target\.getTargets 初始化失败/,
+    );
+
+    assert.equal(browserClosed, 1, 'initPage 失败必须关闭已启动的浏览器进程');
+    assert.equal(proxyClosed, 1, 'initPage 失败必须关闭已启动的本地回环代理');
+    assert.ok(cdpUnsubscribed > 0, 'initPage 失败必须回收已挂载的 CDP 事件监听');
+    assert.equal(mgr.activeSessionCount(), 0);
+    assert.equal(activeCountSeen, 0);
+
+    // 临时 Profile 目录应已彻底删除，不残留目录或锁文件
+    const tmpProfilesDir = join(dir, 'plugin-state', 'browser-automation', 'tmp-profiles');
+    const leftover = existsSync(tmpProfilesDir) ? readdirSync(tmpProfilesDir) : [];
+    assert.deepEqual(leftover, [], 'initPage 失败后临时 Profile 目录必须已清理');
+  }
 });

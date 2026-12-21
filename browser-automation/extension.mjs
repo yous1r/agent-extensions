@@ -8,9 +8,42 @@
 import { createBrowserSessionManager } from './lib/session-manager.mjs';
 import { createBrowserTools } from './lib/tools.mjs';
 
-export default function browserAutomationExtension(pi) {
-  const manager = createBrowserSessionManager();
+const activeManagers = new Set();
+let signalHandlersBound = false;
 
+function ensureProcessSignalCleanup() {
+  if (signalHandlersBound) return;
+  signalHandlersBound = true;
+  const cleanupAll = () => {
+    for (const mgr of [...activeManagers]) {
+      activeManagers.delete(mgr);
+      void mgr.closeAll('process-signal');
+    }
+  };
+  process.once('SIGTERM', cleanupAll);
+  process.once('SIGINT', cleanupAll);
+}
+
+/** 诊断辅助：当前仍有活跃浏览器实例并登记在进程退出兜底表中的管理器数量 */
+export function getActiveBrowserManagerCount() {
+  return activeManagers.size;
+}
+
+export default function browserAutomationExtension(pi) {
+  ensureProcessSignalCleanup();
+
+  let manager;
+  manager = createBrowserSessionManager({
+    onActiveCountChange(count) {
+      if (count > 0) {
+        activeManagers.add(manager);
+      } else {
+        activeManagers.delete(manager);
+      }
+    },
+  });
+
+  let disposeHookBound = false;
   function queryHost() {
     let host = null;
     try {
@@ -20,6 +53,13 @@ export default function browserAutomationExtension(pi) {
     } catch {
       // ignore
     }
+    if (!disposeHookBound && typeof host?.onSessionDispose === 'function') {
+      disposeHookBound = true;
+      host.onSessionDispose(() => {
+        activeManagers.delete(manager);
+        return manager.closeAll('session-dispose');
+      });
+    }
     return host ?? {};
   }
 
@@ -28,9 +68,10 @@ export default function browserAutomationExtension(pi) {
     pi.registerTool(tool);
   }
 
-  const cleanupOnSignal = () => {
-    void manager.closeAll('process-signal');
-  };
-  process.once('SIGTERM', cleanupOnSignal);
-  process.once('SIGINT', cleanupOnSignal);
+  if (typeof pi?.on === 'function') {
+    pi.on('session_shutdown', () => {
+      activeManagers.delete(manager);
+      return manager.closeAll('session-shutdown');
+    });
+  }
 }

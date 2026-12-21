@@ -104,6 +104,7 @@ export function createBrowserSessionManager({
   launchBrowserImpl = launchChromiumBrowser,
   discoverBrowserImpl = discoverBrowserExecutable,
   createProxyImpl = createLocalLoopbackProxy,
+  onActiveCountChange,
 } = {}) {
   const sessions = new Map(); // sessionId -> ManagedBrowserSession
   const activeProfileOwners = new Map(); // resolvedProfileDir -> { sessionId, instanceId }
@@ -198,6 +199,8 @@ export function createBrowserSessionManager({
     // 远程会话按需启动仅监听 127.0.0.1:0 的本地回环代理
     const blockedRequests = [];
     let proxy = null;
+    let browser = null;
+    let managed = null;
     try {
       if (!isLocalHost) {
         if (typeof hostCtx.openTunnel !== 'function') {
@@ -211,7 +214,7 @@ export function createBrowserSessionManager({
         });
       }
 
-      const browser = await launchBrowserImpl({
+      browser = await launchBrowserImpl({
         executablePath,
         userDataDir: profile.dir,
         headed: cfg.headed,
@@ -223,7 +226,7 @@ export function createBrowserSessionManager({
       const refAllocator = createSessionRefAllocator(hostCtx.dataDir, sessionId);
       const previewStore = createPreviewStore(hostCtx.dataDir, sessionId, instanceId);
 
-      const managed = createManagedInstance({
+      managed = createManagedInstance({
         sessionId,
         instanceId,
         hostId,
@@ -241,12 +244,14 @@ export function createBrowserSessionManager({
         onClosed: () => {
           if (sessions.get(sessionId) === managed) {
             sessions.delete(sessionId);
+            onActiveCountChange?.(sessions.size);
           }
         },
       });
 
       await managed.initPage();
       sessions.set(sessionId, managed);
+      onActiveCountChange?.(sessions.size);
 
       // 挂载宿主会话释放回调（P1-6：LRU 淘汰、删除会话、插件卸载、核心退出均统一触发）
       if (typeof hostCtx.onSessionDispose === 'function') {
@@ -256,13 +261,18 @@ export function createBrowserSessionManager({
 
       return managed;
     } catch (err) {
-      if (proxy) await proxy.close().catch(() => {});
-      releaseProfileLock();
-      if (!profile.persistent) {
-        try {
-          rmSync(profile.dir, { recursive: true, force: true });
-        } catch {
-          // ignore
+      if (managed) {
+        await managed.close('init-failed').catch(() => {});
+      } else {
+        if (browser) await browser.close().catch(() => {});
+        if (proxy) await proxy.close().catch(() => {});
+        releaseProfileLock();
+        if (!profile.persistent) {
+          try {
+            rmSync(profile.dir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
         }
       }
       throw err;

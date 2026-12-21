@@ -266,6 +266,9 @@ export async function launchChromiumBrowser({
   viewportWidth = 1280,
   viewportHeight = 800,
   startupTimeoutMs = 15_000,
+  spawnImpl = spawn,
+  connectCdpImpl = connectCdpWebSocket,
+  killProcessTreeImpl = killProcessTree,
 }) {
   const args = [
     '--remote-debugging-port=0',
@@ -286,49 +289,12 @@ export async function launchChromiumBrowser({
   }
   args.push('about:blank');
 
-  const child = spawn(executablePath, args, {
+  const child = spawnImpl(executablePath, args, {
     stdio: ['ignore', 'ignore', 'pipe'],
     env: buildSafeBrowserEnv(process.env),
     windowsHide: !headed,
   });
 
-  const wsUrl = await new Promise((resolve, reject) => {
-    let settled = false;
-    let stderrTail = '';
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      void killProcessTree(child.pid);
-      reject(new Error(`浏览器启动超时（${startupTimeoutMs}ms）`));
-    }, startupTimeoutMs);
-    timer.unref?.();
-
-    const finish = (err, url) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(url);
-    };
-
-    child.stderr?.on('data', chunk => {
-      const text = chunk.toString('utf8');
-      stderrTail = (stderrTail + text).slice(-4096);
-      const match = stderrTail.match(DEVTOOLS_WS_RE);
-      if (match?.[1]) {
-        finish(null, match[1]);
-      }
-    });
-
-    child.once('error', err => {
-      finish(new Error(`无法启动浏览器进程: ${err.message}`));
-    });
-    child.once('exit', (code, signal) => {
-      finish(new Error(`浏览器在就绪前退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}）`));
-    });
-  });
-
-  const cdp = await connectCdpWebSocket(wsUrl);
   let exited = child.exitCode !== null;
   const exitPromise = exited
     ? Promise.resolve()
@@ -338,6 +304,69 @@ export async function launchChromiumBrowser({
           resolve();
         });
       });
+
+  const wsUrl = await new Promise((resolve, reject) => {
+    let settled = false;
+    let stderrTail = '';
+
+    const detachStartupListeners = () => {
+      child.stderr?.off('data', onStderrData);
+      child.off('error', onStartupError);
+      child.off('exit', onStartupExit);
+    };
+
+    const finish = (err, url) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      detachStartupListeners();
+      if (err) {
+        reject(err);
+      } else {
+        // 就绪后排空 stderr 管道，避免缓冲区写满阻塞浏览器进程或保留启动期闭包
+        child.stderr?.resume?.();
+        resolve(url);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      void killProcessTreeImpl(child.pid).catch(() => {});
+      finish(new Error(`浏览器启动超时（${startupTimeoutMs}ms）`));
+    }, startupTimeoutMs);
+    timer.unref?.();
+
+    const onStderrData = chunk => {
+      const text = chunk.toString('utf8');
+      stderrTail = (stderrTail + text).slice(-4096);
+      const match = stderrTail.match(DEVTOOLS_WS_RE);
+      if (match?.[1]) {
+        finish(null, match[1]);
+      }
+    };
+
+    const onStartupError = err => {
+      finish(new Error(`无法启动浏览器进程: ${err.message}`));
+    };
+
+    const onStartupExit = (code, signal) => {
+      finish(new Error(`浏览器在就绪前退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}）`));
+    };
+
+    child.stderr?.on('data', onStderrData);
+    child.once('error', onStartupError);
+    child.once('exit', onStartupExit);
+  });
+
+  let cdp;
+  try {
+    cdp = await connectCdpImpl(wsUrl, { timeoutMs: startupTimeoutMs });
+  } catch (err) {
+    if (!exited && child.exitCode === null && child.pid) {
+      await killProcessTreeImpl(child.pid).catch(() => {});
+    }
+    throw err;
+  }
 
   return {
     pid: child.pid,
@@ -361,7 +390,7 @@ export async function launchChromiumBrowser({
         ]);
       }
       if (!exited && child.pid) {
-        await killProcessTree(child.pid);
+        await killProcessTreeImpl(child.pid);
         await Promise.race([
           exitPromise,
           new Promise(resolve => {
