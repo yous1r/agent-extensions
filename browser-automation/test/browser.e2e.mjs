@@ -441,14 +441,14 @@ test(
     await sessA.close();
     assert.equal(existsSync(persistDir), true, '持久化 Profile 目录关闭后必须保留');
 
-    /* ================= E8：真实 PluginHost 加载 3 份 Skill，远程 read 与 /skill: 均读正文且撤权生效 ================= */
+    /* ================= E8：真实 PluginHost 加载 4 份 Skill（含工具参考），远程 read 与 /skill: 均读正文且撤权生效 ================= */
     let pluginDisabled = false;
     const pluginHost = createPluginHost({
       dir: pluginRepoRoot,
       isDisabled: id => pluginDisabled && id === 'browser-automation',
     });
     const skills = pluginHost.authorizedSkills();
-    assert.equal(skills.length, 3);
+    assert.equal(skills.length, 4);
     const smokeSkill = skills.find(s => s.filePath.includes('web-smoke-check'));
     assert.ok(smokeSkill);
 

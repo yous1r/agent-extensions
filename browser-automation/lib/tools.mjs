@@ -312,6 +312,11 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_navigate',
       label: '打开网页',
       description: '在当前会话的控制机浏览器中打开或跳转 URL（远程开发自动经 host-core 回环隧道穿透）。',
+      promptSnippet: 'Open or navigate the session browser to a URL (local or remote-loopback only)',
+      promptGuidelines: [
+        '需要打开网页或切换地址时先用 browser_navigate；新会话首次调用会自动启动浏览器，远程会话仅放行目标机回环地址。',
+        '导航后要点击/填写元素，先调用 browser_snapshot 获取最新 @eN 引用。',
+      ],
       parameters: {
         type: 'object',
         required: ['url'],
@@ -370,7 +375,11 @@ export function createBrowserTools({ manager, getHost }) {
     {
       name: 'browser_snapshot',
       label: '页面 ARIA 快照',
-      description: '捕获当前页的精简交互 ARIA 树并分配单调不复用的 @eN 短引用（按最终 16 KiB 与 snapshotMaxBytes 预算截断）。',
+      description: '捕获当前页的精简交互 ARIA 树并分配单调不复用的 @eN 短引用（按最终 16 KiB 与 snapshotMaxBytes 预算截断）；点击/填写前先用本工具获取引用。',
+      promptSnippet: 'Capture a compact ARIA snapshot with @eN element refs for click/fill targets',
+      promptGuidelines: [
+        '点击或填写前先调用 browser_snapshot 获取 @eN 引用；页面跳转、切换标签或重新快照后旧引用立即失效，必须重新快照。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -403,6 +412,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_click',
       label: '点击元素',
       description: '按 @eN 引用或 CSS 选择器点击元素；若中途取消则明确报告结果不确定，绝不自动重试。',
+      promptSnippet: 'Click an element by @eN ref from the latest snapshot or CSS selector',
+      promptGuidelines: [
+        '优先使用最新 browser_snapshot 的 @eN 引用；取消或超时导致结果不确定时绝不自动重试，先用快照/网络日志核验。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -423,6 +436,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_fill',
       label: '填写输入框',
       description: '清空并填写 @eN 或 CSS 选择器指向的输入框（触发 input/change 兼容受控组件），可选按 Enter 提交。',
+      promptSnippet: 'Clear and fill an input by @eN ref or selector, optionally submit with Enter',
+      promptGuidelines: [
+        '填写前先确保使用最新快照的 @eN 引用；结果不确定时不要盲目重复填写或提交。',
+      ],
       parameters: {
         type: 'object',
         required: ['value'],
@@ -449,6 +466,7 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_press',
       label: '发送按键',
       description: '向当前焦点或指定元素发送按键（如 Enter、Escape、Tab、Control+a）。',
+      promptSnippet: 'Send a key or key combo (Enter, Escape, Tab, Control+a) to the focused element',
       parameters: {
         type: 'object',
         required: ['key'],
@@ -475,6 +493,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_wait',
       label: '等待页面状态',
       description: '等待文本出现/消失、选择器可见/隐藏、URL 包含子串或短时稳定（带总超时，不因 WS/SSE 永久挂起）。',
+      promptSnippet: 'Wait for text/selector/URL conditions or a fixed delay with bounded timeout',
+      promptGuidelines: [
+        '优先使用条件等待（text / textGone / selector / urlIncludes），避免无意义的长 sleep。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -531,6 +553,7 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_console',
       label: '查询 Console 日志',
       description: '查询当前会话最近收集的浏览器 Console 日志（最多 200 条），支持按级别筛选与超长脱敏落盘。',
+      promptSnippet: 'Read recent browser console logs filtered by level',
       parameters: {
         type: 'object',
         properties: {
@@ -566,6 +589,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_network',
       label: '查询网络请求',
       description: '查询最近网络请求（默认不采集响应正文与 Cookie/Authorization；外部非回环拦截归类为 blocked-by-loopback-policy）。获取指定响应正文需独立用户授权。',
+      promptSnippet: 'Inspect recent network requests/failures; response body needs explicit user authorization',
+      promptGuidelines: [
+        'browser_network 默认不返回响应正文与敏感头；获取 responseBodyForRequestId 必须先获得用户独立授权。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -628,6 +655,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_screenshot',
       label: '页面截图',
       description: '截取当前视口或全页图片并存为受限会话工件；仅当 includeImage=true 且获得用户独立授权时才随结果附带压缩图片。',
+      promptSnippet: 'Capture viewport/full-page screenshot artifact; inline image to model requires explicit authorization',
+      promptGuidelines: [
+        'browser_screenshot 默认只保存本地工件；includeImage:true 会把图片发给模型，必须先获得用户独立授权。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -701,6 +732,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_eval',
       label: '页面结构化查询 / 受权求值',
       description: '默认仅执行预定义结构化查询（title/url/text/count/visible/attributes）；执行任意 JS（mode="expression"）具有副作用，必须获得独立用户授权。',
+      promptSnippet: 'Run predefined structured queries (title/url/text/count/visible/attributes); arbitrary JS needs explicit authorization',
+      promptGuidelines: [
+        'browser_eval 默认用 structured 预定义查询；mode:"expression" 执行任意 JS 有副作用，必须先获得用户独立授权。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -789,6 +824,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_tabs',
       label: '标签页管理',
       description: '列出、新建、切换或关闭当前浏览器实例的标签页。',
+      promptSnippet: 'List, open, switch, or close browser tabs in the session browser',
+      promptGuidelines: [
+        '切换或关闭标签后旧 @eN 引用失效，需要重新调用 browser_snapshot。',
+      ],
       parameters: {
         type: 'object',
         properties: {
@@ -837,6 +876,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_close',
       label: '关闭浏览器',
       description: '关闭当前会话的浏览器实例、本地代理、隧道与临时 Profile，并清理预览目录。',
+      promptSnippet: 'Close the session browser and release proxy/tunnel/temp profile/preview resources',
+      promptGuidelines: [
+        '任务结束或不再需要浏览器时调用 browser_close 释放资源。',
+      ],
       parameters: { type: 'object', properties: {} },
       async execute() {
         return withSafeTool(async ({ hostCtx, scrub }) => {
@@ -854,6 +897,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_smoke_check',
       label: '页面冒烟巡检（复合）',
       description: '一键完成：打开 URL → 等待稳定（排除 WS/SSE）→ 白屏检测 → 汇总 Console/Network 异常 → 输出 @eN 快照（严格遵守 16 KiB 总预算与强制 PII 脱敏）。',
+      promptSnippet: 'One-step smoke check: open URL, wait stable, detect blank page, summarize console/network errors, return @eN snapshot',
+      promptGuidelines: [
+        '页面冒烟巡检优先使用 browser_smoke_check 复合工具，避免多轮零散调用；需要留证可传 captureScreenshot:true。',
+      ],
       parameters: {
         type: 'object',
         required: ['url'],
@@ -949,6 +996,10 @@ export function createBrowserTools({ manager, getHost }) {
       name: 'browser_fill_and_submit',
       label: '批量填表与提交（复合）',
       description: '按字段列表批量填写表单并可选点击提交按钮与等待稳定，返回最新 URL、新增异常与精简快照；取消或结果未知时绝不自动重提。',
+      promptSnippet: 'Fill multiple form fields and optionally submit, returning updated URL, errors, and snapshot',
+      promptGuidelines: [
+        '多字段表单回归优先使用 browser_fill_and_submit；提交取消或结果未知时绝不自动重提，先核验业务状态。',
+      ],
       parameters: {
         type: 'object',
         required: ['fields'],

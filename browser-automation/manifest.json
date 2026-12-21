@@ -8,6 +8,7 @@
   "contributes": {
     "agentExtension": "extension.mjs",
     "skills": [
+      "skills/browser-tools/SKILL.md",
       "skills/web-smoke-check/SKILL.md",
       "skills/web-form-regression/SKILL.md",
       "skills/web-error-triage/SKILL.md"

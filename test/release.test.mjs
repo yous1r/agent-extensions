@@ -435,8 +435,8 @@ test('本地预览 HTTP 源完整闭环：plugins.json → releaseManifest → .
     const parsed = readPlugin(installDir, entry.id);
     assert.equal(parsed.version, entry.version);
     if (entry.id === 'browser-automation') {
-      assert.equal(parsed.contributes.skills.length, 3);
-      assert.equal(entry.contributes.skillCount, 3);
+      assert.equal(parsed.contributes.skills.length, 4);
+      assert.equal(entry.contributes.skillCount, 4);
     }
   }
 });

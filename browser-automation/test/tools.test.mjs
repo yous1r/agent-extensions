@@ -121,12 +121,13 @@ function createMockBrowserHarness() {
   };
 }
 
-test('extension.mjs 注册全部 14 个工具（12 原子 + 2 复合）', () => {
-  const names = [];
+test('extension.mjs 注册全部 14 个工具（12 原子 + 2 复合）并暴露系统提示词可发现说明', () => {
+  const defs = [];
   extensionRegister({
     events: { emit: () => {} },
-    registerTool: def => names.push(def.name),
+    registerTool: def => defs.push(def),
   });
+  const names = defs.map(def => def.name);
   assert.equal(names.length, 14);
   for (const expected of [
     'browser_navigate',
@@ -145,6 +146,19 @@ test('extension.mjs 注册全部 14 个工具（12 原子 + 2 复合）', () => 
     'browser_fill_and_submit',
   ]) {
     assert.ok(names.includes(expected), `缺少工具 ${expected}`);
+  }
+  for (const def of defs) {
+    assert.ok(typeof def.description === 'string' && def.description.trim().length > 0, `${def.name} 缺少工具说明 description`);
+    assert.ok(typeof def.promptSnippet === 'string' && def.promptSnippet.trim().length > 0, `${def.name} 缺少 promptSnippet，系统提示词不会列出该工具`);
+    assert.equal(def.parameters?.type, 'object', `${def.name} 缺少合法 JSON Schema parameters`);
+    assert.ok(def.parameters?.properties && typeof def.parameters.properties === 'object', `${def.name} 缺少 parameters.properties`);
+    if (def.promptGuidelines !== undefined) {
+      assert.ok(Array.isArray(def.promptGuidelines) && def.promptGuidelines.every(g => typeof g === 'string' && g.trim().length > 0), `${def.name} promptGuidelines 非法`);
+    }
+  }
+  for (const key of ['browser_snapshot', 'browser_smoke_check', 'browser_click', 'browser_eval', 'browser_screenshot', 'browser_network']) {
+    const def = defs.find(d => d.name === key);
+    assert.ok(def.promptGuidelines?.length > 0, `${key} 缺少 promptGuidelines`);
   }
 });
 
