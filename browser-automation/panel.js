@@ -20,7 +20,7 @@ if (!wb || wb.pluginApiVersion !== 2) {
   throw new Error('browser-automation 预览面板需要 Workbench Plugin API v2');
 }
 
-const { createEffect, createSignal, onCleanup, onSettled } = wb.solid;
+const { createEffect, createSignal, onSettled } = wb.solid;
 const { h } = wb;
 
 const PLUGIN_ID = 'browser-automation';
@@ -81,8 +81,8 @@ function BrowserPreviewPanel(props) {
   const staleTimers = new Set();
 
   function scheduleRevoke(url, delayMs = 800) {
-    const timer = setTimeout(() => {
-      staleTimers.delete(timer);
+    if (!url) return;
+    const revoke = () => {
       if (url && url !== currentObjectUrl) {
         try {
           URL.revokeObjectURL(url);
@@ -90,6 +90,14 @@ function BrowserPreviewPanel(props) {
           // ignore
         }
       }
+    };
+    if (delayMs <= 0) {
+      revoke();
+      return;
+    }
+    const timer = setTimeout(() => {
+      staleTimers.delete(timer);
+      revoke();
     }, delayMs);
     staleTimers.add(timer);
   }
@@ -97,6 +105,8 @@ function BrowserPreviewPanel(props) {
   function clearFrameUrl() {
     renderedKey = '';
     setFrameUrl(null);
+    for (const timer of staleTimers) clearTimeout(timer);
+    staleTimers.clear();
     const old = currentObjectUrl;
     currentObjectUrl = null;
     if (old) scheduleRevoke(old, 0);
@@ -167,6 +177,9 @@ function BrowserPreviewPanel(props) {
       let disposed = false;
       let leaseId = null;
       let leaseInstanceId = null;
+      let leaseGen = 0;
+      let acquireInFlight = null;
+      let renewInFlight = false;
       let pollSeq = 0;
       let inFlightAbort = null;
       let pollTimer = null;
@@ -175,12 +188,18 @@ function BrowserPreviewPanel(props) {
 
       const base = `/api/plugin-state/${PLUGIN_ID}/sessions/${encodeURIComponent(sessionId)}`;
 
+      const deleteLeaseById = id => {
+        if (!id) return;
+        void wb.api(`${base}/viewers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+      };
+
       const releaseLease = () => {
+        leaseGen += 1;
+        acquireInFlight = null;
         const id = leaseId;
         leaseId = null;
         leaseInstanceId = null;
-        if (!id) return;
-        void wb.api(`${base}/viewers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+        deleteLeaseById(id);
       };
 
       if (!visible) {
@@ -190,41 +209,58 @@ function BrowserPreviewPanel(props) {
         return;
       }
 
-      const acquireLease = async instanceId => {
-        try {
-          const res = await wb.api(`${base}/viewers`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(instanceId ? { instanceId } : {}),
-          });
-          if (disposed) {
-            if (res?.leaseId) {
-              void wb.api(`${base}/viewers/${encodeURIComponent(res.leaseId)}`, { method: 'DELETE' }).catch(() => {});
+      const acquireLease = instanceId => {
+        if (disposed) return Promise.resolve();
+        if (acquireInFlight) return acquireInFlight;
+        const gen = leaseGen;
+        const pending = (async () => {
+          try {
+            const res = await wb.api(`${base}/viewers`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(instanceId ? { instanceId } : {}),
+            });
+            const nextId = res?.leaseId || null;
+            if (disposed || gen !== leaseGen) {
+              deleteLeaseById(nextId);
+              return;
             }
-            return;
+            if (leaseId && leaseId !== nextId) {
+              deleteLeaseById(leaseId);
+            }
+            leaseId = nextId;
+            leaseInstanceId = instanceId || null;
+          } catch {
+            // 忽略租约暂时不可用
+          } finally {
+            if (acquireInFlight === pending) acquireInFlight = null;
           }
-          leaseId = res?.leaseId || null;
-          leaseInstanceId = instanceId || null;
-        } catch {
-          // 忽略租约暂时不可用
-        }
+        })();
+        acquireInFlight = pending;
+        return pending;
       };
 
       const renewLease = async () => {
-        if (disposed) return;
+        if (disposed || acquireInFlight || renewInFlight) return;
         if (!leaseId) {
           await acquireLease(leaseInstanceId);
           return;
         }
+        const currentId = leaseId;
+        const gen = leaseGen;
+        renewInFlight = true;
         try {
-          await wb.api(`${base}/viewers/${encodeURIComponent(leaseId)}`, {
+          await wb.api(`${base}/viewers/${encodeURIComponent(currentId)}`, {
             method: 'PATCH',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(leaseInstanceId ? { instanceId: leaseInstanceId } : {}),
           });
         } catch {
+          if (disposed || gen !== leaseGen || leaseId !== currentId) return;
           leaseId = null;
           await acquireLease(leaseInstanceId);
+        } finally {
+          renewInFlight = false;
         }
       };
 
@@ -236,59 +272,63 @@ function BrowserPreviewPanel(props) {
         inFlightAbort = ac;
         const isStale = () => disposed || seq !== pollSeq;
 
-        let snap;
         try {
-          snap = await wb.api(`${base}/state.json`, { signal: ac.signal });
-        } catch (err) {
-          if (isStale() || ac.signal.aborted) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('HTTP 404')) {
-            // 会话尚未启动浏览器：显示空闲态
-            if (lastStateSig !== '') {
-              lastStateSig = '';
-              setState(null);
-            }
-            clearFrameUrl();
-            setErrorText('');
-          } else {
-            setErrorText(msg);
-          }
-          return;
-        }
-        if (isStale() || !snap || snap.sessionId !== sessionId) return;
-
-        // 实例切换：作废旧租约、清屏并按新实例重新申请租约
-        if (leaseInstanceId && snap.instanceId && leaseInstanceId !== snap.instanceId) {
-          releaseLease();
-          clearFrameUrl();
-          void acquireLease(snap.instanceId);
-        } else if (!leaseInstanceId && snap.instanceId) {
-          leaseInstanceId = snap.instanceId;
-        }
-
-        setErrorText('');
-        const sig = stateSignature(snap);
-        if (sig !== lastStateSig) {
-          lastStateSig = sig;
-          setState(snap);
-        }
-
-        const frameFile = typeof snap.frameFile === 'string' ? snap.frameFile : '';
-        const frameKey = `${snap.instanceId || ''}:${snap.frameSeq || 0}:${frameFile}`;
-        if (snap.active && snap.livePreview && frameFile && frameKey !== renderedKey) {
-          if (!/^[a-zA-Z0-9._-]+$/.test(frameFile)) return;
+          let snap;
           try {
-            const blob = await wb.apiBlob(`${base}/${encodeURIComponent(frameFile)}`, { signal: ac.signal });
-            if (isStale()) return;
-            setFrameBlob(blob, frameKey, isStale);
+            snap = await wb.api(`${base}/state.json`, { signal: ac.signal });
           } catch (err) {
             if (isStale() || ac.signal.aborted) return;
             const msg = err instanceof Error ? err.message : String(err);
-            // 帧文件在轮询间隙被更新的帧回收（404）时保留上一帧画面，等下次轮询重试，不清屏不闪回占位
-            if (!msg.includes('HTTP 404')) setErrorText(msg);
+            if (msg.includes('HTTP 404')) {
+              // 会话尚未启动浏览器：显示空闲态
+              if (lastStateSig !== '') {
+                lastStateSig = '';
+                setState(null);
+              }
+              clearFrameUrl();
+              setErrorText('');
+            } else {
+              setErrorText(msg);
+            }
+            return;
           }
-        } else if (!snap.active || !snap.livePreview) {
-          if (renderedKey !== '') clearFrameUrl();
+          if (isStale() || !snap || snap.sessionId !== sessionId) return;
+
+          // 实例切换：作废旧租约、清屏并按新实例重新申请租约
+          if (leaseInstanceId && snap.instanceId && leaseInstanceId !== snap.instanceId) {
+            releaseLease();
+            clearFrameUrl();
+            void acquireLease(snap.instanceId);
+          } else if (!leaseInstanceId && snap.instanceId) {
+            leaseInstanceId = snap.instanceId;
+          }
+
+          setErrorText('');
+          const sig = stateSignature(snap);
+          if (sig !== lastStateSig) {
+            lastStateSig = sig;
+            setState(snap);
+          }
+
+          const frameFile = typeof snap.frameFile === 'string' ? snap.frameFile : '';
+          const frameKey = `${snap.instanceId || ''}:${snap.frameSeq || 0}:${frameFile}`;
+          if (snap.active && snap.livePreview && frameFile && frameKey !== renderedKey) {
+            if (!/^[a-zA-Z0-9._-]+$/.test(frameFile)) return;
+            try {
+              const blob = await wb.apiBlob(`${base}/${encodeURIComponent(frameFile)}`, { signal: ac.signal });
+              if (isStale()) return;
+              setFrameBlob(blob, frameKey, isStale);
+            } catch (err) {
+              if (isStale() || ac.signal.aborted) return;
+              const msg = err instanceof Error ? err.message : String(err);
+              // 帧文件在轮询间隙被更新的帧回收（404）时保留上一帧画面，等下次轮询重试，不清屏不闪回占位
+              if (!msg.includes('HTTP 404')) setErrorText(msg);
+            }
+          } else if (!snap.active || !snap.livePreview) {
+            if (renderedKey !== '') clearFrameUrl();
+          }
+        } finally {
+          if (inFlightAbort === ac) inFlightAbort = null;
         }
       };
 
@@ -297,14 +337,25 @@ function BrowserPreviewPanel(props) {
       pollTimer = window.setInterval(() => void pollOnce(), POLL_MS);
       renewTimer = window.setInterval(() => void renewLease(), RENEW_MS);
 
-      onCleanup(() => {
+      // SolidJS v2：createEffect 副作用阶段无 reactive owner，必须通过 return () => { ... } 返回清理函数
+      return () => {
+        if (disposed) return;
         disposed = true;
         pollSeq += 1;
-        if (pollTimer) clearInterval(pollTimer);
-        if (renewTimer) clearInterval(renewTimer);
-        if (inFlightAbort) inFlightAbort.abort();
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (renewTimer) {
+          clearInterval(renewTimer);
+          renewTimer = null;
+        }
+        if (inFlightAbort) {
+          inFlightAbort.abort();
+          inFlightAbort = null;
+        }
         releaseLease();
-      });
+      };
     },
   );
 

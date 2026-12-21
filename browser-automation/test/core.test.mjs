@@ -5,6 +5,8 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import { buildSafeBrowserEnv } from '../lib/cdp-client.mjs';
 import { discoverBrowserExecutable } from '../lib/chrome-discovery.mjs';
@@ -461,4 +463,350 @@ test('Profile 隔离（POSIX 大小写 + 宿主隔离）、并发目录锁、版
   assert.equal(existsSync(s1.profile.dir), true);
   const s2 = await mgr.ensureSession(makeHost('sess-two'));
   await s2.close();
+});
+
+test('panel.js：Solid 2 return 清理契约，20 次切换/暂停/卸载与并发租约竞态均零泄露', async () => {
+  const panelPath = fileURLToPath(new URL('../panel.js', import.meta.url));
+  const panelSrc = readFileSync(panelPath, 'utf8');
+
+  // 轻量 Solid 2 语义模拟器：createEffect / onSettled 均通过返回清理函数释放，调用 onCleanup 即判失败
+  function createMockSolid2() {
+    const effects = [];
+    const settledCleanups = [];
+    let currentDeps = null;
+    let inSideEffect = false;
+    const forbiddenOnCleanupCalls = [];
+
+    function createSignal(initial) {
+      let value = initial;
+      const subs = new Set();
+      const get = () => {
+        if (currentDeps) subs.add(currentDeps);
+        return value;
+      };
+      const set = next => {
+        const resolved = typeof next === 'function' ? next(value) : next;
+        if (Object.is(resolved, value)) return value;
+        value = resolved;
+        for (const eff of [...subs]) eff.dirty = true;
+        flush();
+        return value;
+      };
+      return [get, set];
+    }
+
+    function runEffect(eff) {
+      eff.dirty = false;
+      const prev = currentDeps;
+      currentDeps = eff;
+      let nextVal;
+      try {
+        nextVal = eff.compute(eff.prevVal);
+      } finally {
+        currentDeps = prev;
+      }
+      const same =
+        eff.hasRun &&
+        (Object.is(nextVal, eff.prevVal) ||
+          (typeof nextVal === 'object' &&
+            nextVal !== null &&
+            typeof eff.prevVal === 'object' &&
+            eff.prevVal !== null &&
+            JSON.stringify(nextVal) === JSON.stringify(eff.prevVal)));
+      if (same) return;
+      if (typeof eff.cleanup === 'function') {
+        const fn = eff.cleanup;
+        eff.cleanup = null;
+        fn();
+      }
+      eff.prevVal = nextVal;
+      eff.hasRun = true;
+      inSideEffect = true;
+      try {
+        const ret = eff.effect(nextVal);
+        eff.cleanup = typeof ret === 'function' ? ret : null;
+      } finally {
+        inSideEffect = false;
+      }
+    }
+
+    function flush() {
+      for (const eff of [...effects]) {
+        if (!eff.disposed && (eff.dirty || !eff.hasRun)) runEffect(eff);
+      }
+    }
+
+    function createEffect(compute, effect) {
+      const eff = { compute, effect, prevVal: undefined, hasRun: false, dirty: true, cleanup: null, disposed: false };
+      effects.push(eff);
+      runEffect(eff);
+    }
+
+    function onSettled(cb) {
+      inSideEffect = true;
+      try {
+        const ret = cb();
+        if (typeof ret === 'function') settledCleanups.push(ret);
+      } finally {
+        inSideEffect = false;
+      }
+    }
+
+    function onCleanup(fn) {
+      if (inSideEffect) forbiddenOnCleanupCalls.push(fn);
+      return fn;
+    }
+
+    function disposeAll() {
+      for (const eff of [...effects].reverse()) {
+        eff.disposed = true;
+        if (typeof eff.cleanup === 'function') {
+          const fn = eff.cleanup;
+          eff.cleanup = null;
+          fn();
+        }
+      }
+      for (const fn of [...settledCleanups].reverse()) fn();
+      settledCleanups.length = 0;
+    }
+
+    return {
+      solid: { createSignal, createEffect, onSettled, onCleanup },
+      disposeAll,
+      forbiddenOnCleanupCalls,
+    };
+  }
+
+  const settle = () => new Promise(r => setImmediate(r));
+
+  function mountPanel({ delayPost = false } = {}) {
+    const rt = createMockSolid2();
+    let seq = 0;
+    let frameSeq = 0;
+    let postCount = 0;
+    let visibilityState = 'visible';
+    const docListeners = new Set();
+    const intervals = new Map();
+    const timeouts = new Map();
+    const leases = new Set();
+    const urls = new Set();
+    const pendingPosts = [];
+    const buttons = [];
+    let component = null;
+
+    const [panelVisible, setPanelVisible] = rt.solid.createSignal(true);
+    const [sessionId, setSessionId] = rt.solid.createSignal('sess-1');
+
+    const wb = {
+      pluginApiVersion: 2,
+      solid: rt.solid,
+      usePanelVisible: () => panelVisible,
+      registerPanel: mod => {
+        component = mod.component;
+      },
+      h: (tag, props = {}, ...children) => {
+        const node = { tag, props, children, style: {} };
+        if (tag === 'button') buttons.push(node);
+        return node;
+      },
+      api: async (path, init = {}) => {
+        const method = (init.method || 'GET').toUpperCase();
+        if (method === 'POST' && path.endsWith('/viewers')) {
+          postCount += 1;
+          const id = `lease-${++seq}`;
+          if (delayPost) {
+            await new Promise(resolve => pendingPosts.push(resolve));
+          }
+          leases.add(id);
+          return { leaseId: id, ttlMs: 6000 };
+        }
+        if (method === 'DELETE' && path.includes('/viewers/')) {
+          leases.delete(decodeURIComponent(path.split('/').at(-1)));
+          return { ok: true };
+        }
+        if (method === 'PATCH' && path.includes('/viewers/')) {
+          return { ok: true };
+        }
+        if (path.endsWith('/state.json')) {
+          const match = /\/sessions\/([^/]+)\/state\.json$/.exec(path);
+          const sid = match ? decodeURIComponent(match[1]) : 'sess-1';
+          frameSeq += 1;
+          return {
+            sessionId: sid,
+            instanceId: 'inst-1',
+            active: true,
+            livePreview: true,
+            frameSeq,
+            frameFile: `frame-inst-1-${frameSeq}.jpg`,
+            url: 'http://localhost:3000',
+            title: 'demo',
+          };
+        }
+        return {};
+      },
+      apiBlob: async () => ({ size: 16 }),
+    };
+
+    const doc = {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: (ev, fn) => {
+        if (ev === 'visibilitychange') docListeners.add(fn);
+      },
+      removeEventListener: (ev, fn) => {
+        if (ev === 'visibilitychange') docListeners.delete(fn);
+      },
+    };
+
+    const ctx = {
+      window: {
+        workbench: wb,
+        setInterval: (fn, ms) => {
+          const id = ++seq;
+          intervals.set(id, { fn, ms });
+          return id;
+        },
+      },
+      clearInterval: id => intervals.delete(id),
+      setTimeout: (fn, ms) => {
+        const id = ++seq;
+        timeouts.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: id => timeouts.delete(id),
+      document: doc,
+      URL: {
+        createObjectURL: () => {
+          const url = `blob:mock-${++seq}`;
+          urls.add(url);
+          return url;
+        },
+        revokeObjectURL: url => urls.delete(url),
+      },
+      Image: class MockImage {
+        set src(_v) {
+          this.onload?.();
+        }
+      },
+      AbortController,
+    };
+
+    vm.runInNewContext(panelSrc, ctx);
+    assert.equal(typeof component, 'function');
+    const props = {
+      tab: {
+        get sessionId() {
+          return sessionId();
+        },
+      },
+    };
+    component(props);
+    return {
+      rt,
+      setPanelVisible,
+      setSessionId,
+      setDocVisible: next => {
+        visibilityState = next ? 'visible' : 'hidden';
+        for (const fn of [...docListeners]) fn();
+      },
+      togglePause: () => buttons[0]?.props?.onClick?.(),
+      intervals,
+      timeouts,
+      leases,
+      urls,
+      docListeners,
+      pendingPosts,
+      getPostCount: () => postCount,
+      flushTimeouts: () => {
+        for (const [id, item] of [...timeouts]) {
+          timeouts.delete(id);
+          item.fn();
+        }
+      },
+    };
+  }
+
+  // 场景 1：20 次混合显示/隐藏、标签页切换、会话切换、暂停/恢复与卸载后全部归零
+  const s1 = mountPanel();
+  await settle();
+  assert.equal(s1.rt.forbiddenOnCleanupCalls.length, 0, 'createEffect/onSettled 内不得调用 onCleanup');
+  assert.equal(s1.intervals.size, 2);
+  assert.equal(s1.leases.size, 1);
+
+  for (let i = 0; i < 20; i += 1) {
+    s1.setPanelVisible(false);
+    await settle();
+    assert.equal(s1.intervals.size, 0);
+    assert.equal(s1.leases.size, 0);
+
+    s1.setPanelVisible(true);
+    await settle();
+    assert.equal(s1.intervals.size, 2);
+    assert.equal(s1.leases.size, 1);
+
+    if (i % 4 === 0) {
+      s1.setDocVisible(false);
+      await settle();
+      assert.equal(s1.intervals.size, 0);
+      assert.equal(s1.leases.size, 0);
+      s1.setDocVisible(true);
+      await settle();
+    }
+    if (i % 5 === 0) {
+      s1.setSessionId(i % 10 === 0 ? 'sess-2' : 'sess-1');
+      await settle();
+      assert.equal(s1.intervals.size, 2);
+      assert.equal(s1.leases.size, 1);
+    }
+  }
+
+  // 暂停与恢复
+  s1.togglePause();
+  await settle();
+  assert.equal(s1.intervals.size, 0);
+  assert.equal(s1.leases.size, 0);
+  s1.togglePause();
+  await settle();
+  assert.equal(s1.intervals.size, 2);
+  assert.equal(s1.leases.size, 1);
+
+  // 切到空会话并卸载：定时器、延迟 revoke 定时器、租约、Blob URL、document 监听全归零
+  s1.setSessionId('');
+  await settle();
+  assert.equal(s1.intervals.size, 0);
+  assert.equal(s1.timeouts.size, 0);
+  assert.equal(s1.leases.size, 0);
+  assert.equal(s1.urls.size, 0);
+
+  s1.rt.disposeAll();
+  await settle();
+  assert.equal(s1.docListeners.size, 0);
+  assert.equal(s1.intervals.size, 0);
+  assert.equal(s1.timeouts.size, 0);
+  assert.equal(s1.leases.size, 0);
+  assert.equal(s1.urls.size, 0);
+  assert.equal(s1.rt.forbiddenOnCleanupCalls.length, 0);
+
+  // 场景 2：POST /viewers 慢返回时 renewTimer 触发不得并发重复申请，且隐藏后迟到返回立即 DELETE
+  const s2 = mountPanel({ delayPost: true });
+  await settle();
+  assert.equal(s2.getPostCount(), 1);
+  const renewEntry = [...s2.intervals.values()].find(x => x.ms === 2000);
+  assert.ok(renewEntry);
+  renewEntry.fn();
+  await settle();
+  assert.equal(s2.getPostCount(), 1, 'POST /viewers 在途时 renewLease 不得发起重复 POST');
+
+  // 尚未返回前隐藏面板，随后放行迟到的 POST 响应：必须立即触发 DELETE 使租约数归 0
+  s2.setPanelVisible(false);
+  await settle();
+  assert.equal(s2.intervals.size, 0);
+  for (const resolvePost of s2.pendingPosts.splice(0)) resolvePost();
+  await settle();
+  await settle();
+  assert.equal(s2.leases.size, 0, '隐藏后迟到返回的 leaseId 必须立刻 DELETE 释放');
+  s2.rt.disposeAll();
+  await settle();
+  assert.equal(s2.urls.size, 0);
 });

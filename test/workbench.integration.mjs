@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { basename, join, resolve } from 'node:path';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -177,4 +178,155 @@ test('打包生成的 .tar.gz 解压到独立插件目录后可被真实 Workben
   } finally {
     await loader.stop();
   }
+});
+
+test('browser-automation/panel.js 在主仓真实 solid-js@2（--conditions=browser）下高频切换与卸载零泄露', () => {
+  const panelFile = join(root, 'browser-automation', 'panel.js');
+  const script = `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import vm from 'node:vm';
+    import * as Solid from 'solid-js';
+
+    const panelSrc = readFileSync(${JSON.stringify(panelFile)}, 'utf8');
+    const settle = async () => {
+      await new Promise((r) => setImmediate(r));
+      Solid.flush();
+      await new Promise((r) => setImmediate(r));
+      Solid.flush();
+    };
+
+    let seq = 0;
+    let frame = 0;
+    let postCount = 0;
+    let delayPost = false;
+    const pendingPosts = [];
+    const intervals = new Map();
+    const timeouts = new Map();
+    const leases = new Set();
+    const urls = new Set();
+    const docListeners = new Set();
+    let panelComponent = null;
+    let disposeRoot = null;
+
+    const [visible, setVisible] = Solid.createSignal(true);
+    const [sid, setSid] = Solid.createSignal('sess-a');
+
+    const wb = {
+      pluginApiVersion: 2,
+      solid: Solid,
+      h: () => ({ style: {} }),
+      usePanelVisible: () => visible,
+      registerPanel: (mod) => { panelComponent = mod.component; },
+      api: async (path, init = {}) => {
+        const method = (init.method || 'GET').toUpperCase();
+        if (method === 'POST' && path.endsWith('/viewers')) {
+          postCount += 1;
+          const id = 'l-' + (++seq);
+          if (delayPost) await new Promise((r) => pendingPosts.push(r));
+          leases.add(id);
+          return { leaseId: id, ttlMs: 6000 };
+        }
+        if (method === 'DELETE' && path.includes('/viewers/')) {
+          leases.delete(decodeURIComponent(path.split('/').at(-1)));
+          return { ok: true };
+        }
+        if (method === 'PATCH') return { ok: true };
+        frame += 1;
+        const m = /\\/sessions\\/([^/]+)\\/state\\.json$/.exec(path);
+        return {
+          sessionId: m ? decodeURIComponent(m[1]) : sid(),
+          instanceId: 'inst-1',
+          active: true,
+          livePreview: true,
+          frameSeq: frame,
+          frameFile: 'frame-inst-1-' + frame + '.jpg',
+        };
+      },
+      apiBlob: async () => ({ size: 8 }),
+    };
+
+    vm.runInNewContext(panelSrc, {
+      window: {
+        workbench: wb,
+        setInterval: (fn, ms) => { const id = ++seq; intervals.set(id, { fn, ms }); return id; },
+      },
+      clearInterval: (id) => intervals.delete(id),
+      setTimeout: (fn, ms) => { const id = ++seq; timeouts.set(id, { fn, ms }); return id; },
+      clearTimeout: (id) => timeouts.delete(id),
+      document: {
+        visibilityState: 'visible',
+        addEventListener: (ev, fn) => { if (ev === 'visibilitychange') docListeners.add(fn); },
+        removeEventListener: (ev, fn) => { if (ev === 'visibilitychange') docListeners.delete(fn); },
+      },
+      URL: {
+        createObjectURL: () => { const u = 'blob:' + (++seq); urls.add(u); return u; },
+        revokeObjectURL: (u) => urls.delete(u),
+      },
+      Image: class { set src(_v) { this.onload?.(); } },
+      AbortController,
+    });
+
+    assert.equal(typeof panelComponent, 'function');
+    Solid.createRoot((dispose) => {
+      disposeRoot = dispose;
+      panelComponent({ tab: { get sessionId() { return sid(); } } });
+    });
+    await settle();
+    assert.equal(intervals.size, 2);
+    assert.equal(leases.size, 1);
+
+    for (let i = 0; i < 20; i += 1) {
+      setVisible(false);
+      await settle();
+      assert.equal(intervals.size, 0);
+      assert.equal(leases.size, 0);
+      setVisible(true);
+      await settle();
+      assert.equal(intervals.size, 2);
+      assert.equal(leases.size, 1);
+      if (i % 5 === 0) {
+        setSid(i % 10 === 0 ? 'sess-b' : 'sess-a');
+        await settle();
+        assert.equal(intervals.size, 2);
+        assert.equal(leases.size, 1);
+      }
+    }
+
+    // 慢 POST + 2s renewTick 不得并发重复申请，隐藏后延迟返回立刻释放
+    setVisible(false);
+    await settle();
+    delayPost = true;
+    const beforePosts = postCount;
+    setVisible(true);
+    await settle();
+    assert.equal(postCount, beforePosts + 1);
+    const renew = [...intervals.values()].find((x) => x.ms === 2000);
+    assert.ok(renew);
+    renew.fn();
+    await settle();
+    assert.equal(postCount, beforePosts + 1);
+    setVisible(false);
+    await settle();
+    for (const r of pendingPosts.splice(0)) r();
+    await settle();
+    assert.equal(leases.size, 0);
+
+    disposeRoot();
+    await settle();
+    assert.equal(intervals.size, 0);
+    assert.equal(timeouts.size, 0);
+    assert.equal(leases.size, 0);
+    assert.equal(urls.size, 0);
+    assert.equal(docListeners.size, 0);
+    console.log('SOLID2_PANEL_OK');
+  `;
+
+  const result = spawnSync(
+    process.execPath,
+    ['--conditions=browser', '--input-type=module', '-e', script],
+    { cwd: workbench, encoding: 'utf8' },
+  );
+  assert.equal(result.status, 0, `real solid-js@2 panel test failed:\n${result.stderr}\n${result.stdout}`);
+  assert.match(result.stdout, /SOLID2_PANEL_OK/);
 });
