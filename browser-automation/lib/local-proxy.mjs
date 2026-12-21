@@ -166,15 +166,29 @@ function pipeSocketAndTunnel(clientSocket, tunnel, initialClientBytes) {
       .then(() => tunnel.end())
       .catch(() => finishAll());
   });
+  if (clientSocket.readableEnded) {
+    writeChain = writeChain
+      .then(() => tunnel.end())
+      .catch(() => finishAll());
+  }
 
   clientSocket.on('error', () => finishAll());
   clientSocket.on('close', () => {
     if (!closed && !tunnel.closed) {
-      // 仅在异常中断或尚未完成正常半关闭时取消隧道
+      // 异常中断或未完成双向正常半关闭时立即取消隧道；正常双向半关闭则等在途写入/end 完成后确保回收
       if (!clientSocket.readableEnded || !clientSocket.writableFinished) {
         finishAll();
+      } else {
+        void writeChain.finally(() => finishAll());
       }
     }
+  });
+}
+
+function endClientSocketWith(socket, rawResponse) {
+  if (socket.destroyed) return;
+  socket.end(rawResponse, () => {
+    if (!socket.destroyed) socket.destroy();
   });
 }
 
@@ -231,27 +245,52 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
       return;
     }
 
+    let clientAbortedDuringOpen = false;
+    const onEarlyClose = () => {
+      if (!res.writableFinished) clientAbortedDuringOpen = true;
+    };
+    res.once('close', onEarlyClose);
+
     let tunnel;
     try {
       tunnel = await openTunnel({ host, port });
     } catch (err) {
+      res.off('close', onEarlyClose);
       onTunnelError?.(err, `${host}:${port}`);
       const status = err?.status === 403 ? 403 : 502;
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.destroyed) {
         res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' });
         res.end(`Tunnel error: ${err instanceof Error ? err.message : String(err)}`);
       }
+      return;
+    }
+    res.off('close', onEarlyClose);
+
+    // 建连竞态兜底：若等待 openTunnel 期间客户端已断开，立刻回收刚建立的隧道
+    if (clientAbortedDuringOpen || res.destroyed || res.writableEnded || req.socket?.destroyed) {
+      tunnel.close();
       return;
     }
 
     activeTunnels.add(tunnel);
     tunnel.finished.catch(() => {}).finally(() => activeTunnels.delete(tunnel));
 
-    // 使用标准 Duplex 桥接 http.request，完整支持 Keep-Alive、chunked、SSE 流式响应与双向背压
+    // 单请求单隧道：上游显式声明 connection: close（不传 agent: false 以保留 createConnection 生效），
+    // 兼顾普通 HTTP、chunked 与 SSE 长流式响应，并在任意终态确定性回收隧道句柄
     const headers = { ...req.headers };
     delete headers['proxy-connection'];
     delete headers['proxy-authorization'];
+    delete headers['keep-alive'];
+    headers.connection = 'close';
     const tunnelDuplex = tunnelToDuplex(tunnel);
+
+    let tunnelReleased = false;
+    const closeTunnelOnce = () => {
+      if (tunnelReleased) return;
+      tunnelReleased = true;
+      if (!tunnelDuplex.destroyed) tunnelDuplex.destroy();
+      tunnel.close();
+    };
 
     const upstreamReq = http.request(
       {
@@ -263,28 +302,53 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
         createConnection: () => tunnelDuplex,
       },
       upstreamRes => {
+        upstreamRes.once('error', () => {
+          if (!res.writableEnded) res.destroy();
+          closeTunnelOnce();
+        });
+        upstreamRes.once('aborted', () => {
+          if (!res.writableEnded) res.destroy();
+          closeTunnelOnce();
+        });
         if (!res.headersSent) {
-          res.writeHead(upstreamRes.statusCode || 502, upstreamRes.statusMessage, upstreamRes.headers);
+          const downstreamHeaders = { ...upstreamRes.headers };
+          // 剥离上游 hop-by-hop 连接头，避免上游 connection: close 误断下游浏览器与本地代理的连接
+          delete downstreamHeaders.connection;
+          delete downstreamHeaders['keep-alive'];
+          res.writeHead(upstreamRes.statusCode || 502, upstreamRes.statusMessage, downstreamHeaders);
         }
         upstreamRes.pipe(res);
       },
     );
 
-    upstreamReq.on('error', err => {
+    upstreamReq.once('error', err => {
       onTunnelError?.(err, `${host}:${port}`);
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.destroyed) {
         res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
         res.end(`Upstream proxy error: ${err.message}`);
       } else if (!res.writableEnded) {
         res.destroy(err);
       }
+      closeTunnelOnce();
     });
 
-    res.on('close', () => {
+    upstreamReq.once('close', () => {
+      if (res.writableFinished || res.destroyed) {
+        closeTunnelOnce();
+      }
+    });
+
+    req.once('error', () => {
+      upstreamReq.destroy();
+      closeTunnelOnce();
+    });
+
+    res.once('finish', closeTunnelOnce);
+    res.once('close', () => {
       if (!res.writableFinished) {
         upstreamReq.destroy();
-        tunnel.close();
       }
+      closeTunnelOnce();
     });
 
     req.pipe(upstreamReq);
@@ -292,6 +356,24 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
 
   // HTTP Upgrade（明文 ws:// / Vite HMR）
   server.on('upgrade', async (req, clientSocket, head) => {
+    let clientDisconnected = false;
+    const onEarlyClose = () => {
+      clientDisconnected = true;
+    };
+    const onEarlyError = () => {
+      clientDisconnected = true;
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    clientSocket.on('error', onEarlyError);
+    clientSocket.once('end', onEarlyClose);
+    clientSocket.once('close', onEarlyClose);
+
+    const detachEarly = () => {
+      clientSocket.off('error', onEarlyError);
+      clientSocket.off('end', onEarlyClose);
+      clientSocket.off('close', onEarlyClose);
+    };
+
     let targetUrl;
     try {
       const rawUrl = req.url || '';
@@ -299,14 +381,14 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
         ? new URL(rawUrl)
         : new URL(`http://${req.headers.host || ''}${rawUrl}`);
     } catch {
-      clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      endClientSocketWith(clientSocket, 'HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
     const host = targetUrl.hostname;
     const port = targetUrl.port ? Number(targetUrl.port) : 80;
     if (!isLoopbackHost(host)) {
       onBlocked?.({ method: 'UPGRADE', target: `${host}:${port}`, url: targetUrl.href });
-      clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      endClientSocketWith(clientSocket, 'HTTP/1.1 403 Forbidden\r\n\r\n');
       return;
     }
     let tunnel;
@@ -314,9 +396,16 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
       tunnel = await openTunnel({ host, port });
     } catch (err) {
       onTunnelError?.(err, `${host}:${port}`);
-      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      endClientSocketWith(clientSocket, 'HTTP/1.1 502 Bad Gateway\r\n\r\n');
       return;
     }
+    // http.Server 默认 allowHalfOpen=true：客户端提前断开常体现为 readableEnded / 'end' 而非 destroyed
+    if (clientDisconnected || clientSocket.destroyed || clientSocket.readableEnded || clientSocket.writableEnded) {
+      tunnel.close();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      return;
+    }
+    detachEarly();
     activeTunnels.add(tunnel);
     tunnel.finished.catch(() => {}).finally(() => activeTunnels.delete(tunnel));
     const headReq = serializeHttpRequestHead(req, targetUrl);
@@ -326,14 +415,32 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
 
   // HTTP CONNECT（HTTPS / WSS / Vite HMR over TLS）
   server.on('connect', async (req, clientSocket, head) => {
+    let clientDisconnected = false;
+    const onEarlyClose = () => {
+      clientDisconnected = true;
+    };
+    const onEarlyError = () => {
+      clientDisconnected = true;
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    clientSocket.on('error', onEarlyError);
+    clientSocket.once('end', onEarlyClose);
+    clientSocket.once('close', onEarlyClose);
+
+    const detachEarly = () => {
+      clientSocket.off('error', onEarlyError);
+      clientSocket.off('end', onEarlyClose);
+      clientSocket.off('close', onEarlyClose);
+    };
+
     const parsed = parseHostPort(req.url || '', 443);
     if (!parsed) {
-      clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      endClientSocketWith(clientSocket, 'HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
     if (!isLoopbackHost(parsed.host)) {
       onBlocked?.({ method: 'CONNECT', target: `${parsed.host}:${parsed.port}`, url: `https://${parsed.host}:${parsed.port}` });
-      clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      endClientSocketWith(clientSocket, 'HTTP/1.1 403 Forbidden\r\n\r\n');
       return;
     }
     let tunnel;
@@ -342,7 +449,12 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
     } catch (err) {
       onTunnelError?.(err, `${parsed.host}:${parsed.port}`);
       const status = err?.status === 403 ? '403 Forbidden' : '502 Bad Gateway';
-      clientSocket.end(`HTTP/1.1 ${status}\r\n\r\n`);
+      endClientSocketWith(clientSocket, `HTTP/1.1 ${status}\r\n\r\n`);
+      return;
+    }
+    if (clientDisconnected || clientSocket.destroyed || clientSocket.readableEnded || clientSocket.writableEnded) {
+      tunnel.close();
+      if (!clientSocket.destroyed) clientSocket.destroy();
       return;
     }
     activeTunnels.add(tunnel);
@@ -353,8 +465,10 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
       await writeSocketWithDrain(clientSocket, Buffer.from('HTTP/1.1 200 Connection Established\r\n\r\n'));
     } catch {
       tunnel.close();
+      if (!clientSocket.destroyed) clientSocket.destroy();
       return;
     }
+    detachEarly();
     pipeSocketAndTunnel(clientSocket, tunnel, head);
   });
 
@@ -372,6 +486,7 @@ export async function createLocalLoopbackProxy({ openTunnel, onBlocked, onTunnel
   return {
     port,
     proxyUrl: `http://127.0.0.1:${port}`,
+    activeTunnelCount: () => activeTunnels.size,
     async close() {
       for (const t of [...activeTunnels]) {
         try {

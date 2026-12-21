@@ -810,3 +810,300 @@ test('panel.js：Solid 2 return 清理契约，20 次切换/暂停/卸载与并�
   await settle();
   assert.equal(s2.urls.size, 0);
 });
+
+test('local-proxy（FR-3）：50 次普通 HTTP 隧道归零、建连期断连立即回收、SSE 持续保活且断连立即释放', async t => {
+  const seenUpstreamConnectionHeaders = [];
+  const sseServerStreams = new Set();
+
+  const targetHttp = http.createServer((req, res) => {
+    seenUpstreamConnectionHeaders.push(req.headers.connection);
+    if (req.url === '/sse-long') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+      });
+      res.write('data: first\n\n');
+      const timer = setTimeout(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.write('data: second\n\n');
+        }
+      }, 45);
+      sseServerStreams.add(res);
+      res.on('close', () => {
+        clearTimeout(timer);
+        sseServerStreams.delete(res);
+      });
+      return;
+    }
+    if (req.url === '/sse-finite') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: a\n\n');
+      setTimeout(() => {
+        res.write('data: b\n\n');
+        res.end();
+      }, 30);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(`ok:${req.url}`);
+  });
+  await new Promise(resolve => targetHttp.listen(0, '127.0.0.1', resolve));
+  const targetPort = targetHttp.address().port;
+
+  let nextStreamId = 1;
+  let openCallsStarted = 0;
+  let openTunnelCount = 0;
+  let totalOpened = 0;
+  let totalClosed = 0;
+  let openGate = null;
+
+  const openTunnel = async ({ host, port }) => {
+    openCallsStarted += 1;
+    if (openGate) {
+      await openGate;
+    }
+    const sock = net.connect({ host: host === 'localhost' ? '127.0.0.1' : host, port });
+    await new Promise((resolve, reject) => {
+      sock.once('connect', resolve);
+      sock.once('error', reject);
+    });
+    const streamId = nextStreamId++;
+    openTunnelCount += 1;
+    totalOpened += 1;
+    let closed = false;
+    let consumer = null;
+    const queue = [];
+    let endCb = null;
+    let eof = false;
+    let draining = false;
+    let resolveFin;
+    const finished = new Promise(resolve => {
+      resolveFin = resolve;
+    });
+    const markClosed = () => {
+      if (closed) return;
+      closed = true;
+      openTunnelCount -= 1;
+      totalClosed += 1;
+      resolveFin({ bytesTx: 0, bytesRx: 0, reason: 'eof' });
+    };
+    const pump = async () => {
+      if (draining || !consumer) return;
+      draining = true;
+      try {
+        while (queue.length > 0 && !closed) {
+          await consumer(queue.shift());
+        }
+        if (eof && endCb) endCb();
+      } finally {
+        draining = false;
+      }
+    };
+    sock.on('data', d => {
+      queue.push(new Uint8Array(d));
+      void pump();
+    });
+    sock.on('end', () => {
+      eof = true;
+      void pump();
+    });
+    sock.on('close', markClosed);
+    return {
+      streamId,
+      host,
+      port,
+      get closed() {
+        return closed;
+      },
+      write: chunk =>
+        new Promise((resolve, reject) => {
+          if (closed || sock.destroyed) return reject(new Error('tunnel closed'));
+          sock.write(Buffer.from(chunk), err => (err ? reject(err) : resolve()));
+        }),
+      end: () =>
+        new Promise(resolve => {
+          if (closed || sock.destroyed) return resolve();
+          sock.end(() => resolve());
+        }),
+      close: () => {
+        markClosed();
+        if (!sock.destroyed) sock.destroy();
+      },
+      onData: cb => {
+        consumer = cb;
+        void pump();
+        return () => {
+          consumer = null;
+        };
+      },
+      onEnd: cb => {
+        endCb = cb;
+        if (eof && queue.length === 0) cb();
+        return () => {
+          endCb = null;
+        };
+      },
+      finished,
+    };
+  };
+
+  const proxy = await createLocalLoopbackProxy({ openTunnel });
+  const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+  t.after(async () => {
+    keepAliveAgent.destroy();
+    for (const s of [...sseServerStreams]) s.destroy();
+    await proxy.close();
+    targetHttp.closeAllConnections?.();
+    targetHttp.close();
+  });
+
+  const waitUntil = async (pred, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await new Promise(r => setTimeout(r, 10));
+    }
+    return pred();
+  };
+
+  // 1) 连续 50 次普通 HTTP（下游复用 Keep-Alive Agent）：全部成功、上游均收 connection: close、活跃隧道即刻归 0
+  for (let i = 0; i < 50; i += 1) {
+    const body = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: proxy.port,
+          agent: keepAliveAgent,
+          method: 'GET',
+          path: `http://localhost:${targetPort}/item-${i}`,
+          headers: { host: `localhost:${targetPort}` },
+        },
+        res => {
+          const chunks = [];
+          res.on('data', c => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(body.status, 200);
+    assert.equal(body.text, `ok:/item-${i}`);
+  }
+  assert.equal(
+    await waitUntil(() => openTunnelCount === 0 && proxy.activeTunnelCount() === 0),
+    true,
+    `50 次普通 HTTP 后隧道必须全部回收，当前 openTunnelCount=${openTunnelCount}, active=${proxy.activeTunnelCount()}`,
+  );
+  assert.equal(totalOpened, 50);
+  assert.equal(totalClosed, 50);
+  assert.equal(seenUpstreamConnectionHeaders.length, 50);
+  assert.ok(seenUpstreamConnectionHeaders.every(v => v === 'close'));
+
+  // 2) 建连竞态：request / upgrade / connect 在 await openTunnel 期间客户端断开，隧道放行后立即关闭
+  let releaseGate;
+  openGate = new Promise(resolve => {
+    releaseGate = resolve;
+  });
+
+  const abortHttpReq = http.request({
+    host: '127.0.0.1',
+    port: proxy.port,
+    method: 'GET',
+    path: `http://localhost:${targetPort}/abort-during-open`,
+    headers: { host: `localhost:${targetPort}` },
+  });
+  abortHttpReq.on('error', () => {});
+  abortHttpReq.end();
+
+  const abortConnectSock = net.connect(proxy.port, '127.0.0.1', () => {
+    abortConnectSock.write(`CONNECT localhost:${targetPort} HTTP/1.1\r\nHost: localhost:${targetPort}\r\n\r\n`);
+  });
+  abortConnectSock.on('error', () => {});
+
+  const abortUpgradeSock = net.connect(proxy.port, '127.0.0.1', () => {
+    abortUpgradeSock.write(
+      `GET http://localhost:${targetPort}/ws HTTP/1.1\r\nHost: localhost:${targetPort}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+    );
+  });
+  abortUpgradeSock.on('error', () => {});
+
+  assert.equal(
+    await waitUntil(() => openCallsStarted === 53),
+    true,
+    `3 个建连竞态请求都应进入 openTunnel，当前 openCallsStarted=${openCallsStarted}`,
+  );
+  abortHttpReq.destroy();
+  abortConnectSock.destroy();
+  abortUpgradeSock.destroy();
+  await new Promise(r => setTimeout(r, 40));
+
+  openGate = null;
+  releaseGate();
+
+  assert.equal(
+    await waitUntil(() => totalOpened === 53 && totalClosed === 53 && openTunnelCount === 0 && proxy.activeTunnelCount() === 0),
+    true,
+    `建连中断后新建的 3 条隧道必须全部立即回收，当前 opened=${totalOpened}, closed=${totalClosed}, open=${openTunnelCount}, active=${proxy.activeTunnelCount()}`,
+  );
+
+  // 3) SSE 长连接：持续收到多条事件期间保持 1 条活跃隧道，客户端断开后立刻归 0
+  const sseChunks = [];
+  const sseReq = http.request(
+    {
+      host: '127.0.0.1',
+      port: proxy.port,
+      method: 'GET',
+      path: `http://localhost:${targetPort}/sse-long`,
+      headers: { host: `localhost:${targetPort}`, accept: 'text/event-stream' },
+    },
+    res => {
+      res.on('data', c => sseChunks.push(c.toString('utf8')));
+    },
+  );
+  sseReq.on('error', () => {});
+  sseReq.end();
+
+  assert.equal(
+    await waitUntil(() => sseChunks.join('').includes('data: first') && sseChunks.join('').includes('data: second')),
+    true,
+    'SSE 响应必须持续收到后续分片而不被提前切断',
+  );
+  assert.equal(proxy.activeTunnelCount(), 1, 'SSE 流活跃期间隧道应保持开启');
+  assert.equal(openTunnelCount, 1);
+
+  sseReq.destroy();
+  assert.equal(
+    await waitUntil(() => openTunnelCount === 0 && proxy.activeTunnelCount() === 0),
+    true,
+    'SSE 客户端断开后远端隧道必须立即关闭',
+  );
+
+  // 4) SSE 服务端主动结束流：完整收到事件后隧道同样确定性归 0
+  const finiteSse = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: proxy.port,
+        method: 'GET',
+        path: `http://localhost:${targetPort}/sse-finite`,
+        headers: { host: `localhost:${targetPort}`, accept: 'text/event-stream' },
+      },
+      res => {
+        let out = '';
+        res.on('data', c => {
+          out += c.toString('utf8');
+        });
+        res.on('end', () => resolve(out));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  assert.ok(finiteSse.includes('data: a') && finiteSse.includes('data: b'));
+  assert.equal(
+    await waitUntil(() => openTunnelCount === 0 && proxy.activeTunnelCount() === 0),
+    true,
+    'SSE 服务端正常结束流后隧道必须归 0',
+  );
+});
