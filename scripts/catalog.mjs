@@ -44,9 +44,18 @@ function readJson(dir, name) {
 
 function checkContributions(dir, contributes, panelTypes, overlayIds) {
   requireValue(record(contributes), 'contributes 必须是对象');
-  const { panels = [], chatOverlays = [], agentExtension } = contributes;
-  requireValue(Array.isArray(panels) && Array.isArray(chatOverlays), 'panels 和 chatOverlays 必须是数组');
+  const { panels = [], chatOverlays = [], agentExtension, skills = [] } = contributes;
+  requireValue(Array.isArray(panels) && Array.isArray(chatOverlays) && Array.isArray(skills),
+    'panels、chatOverlays 和 skills 必须是数组');
   if (agentExtension !== undefined) checkFile(dir, 'agentExtension', agentExtension, /\.(?:[cm]?js|ts)$/i);
+  const seenSkills = new Set();
+  for (const skill of skills) {
+    requireValue(text(skill) && skill === skill.trim() && !seenSkills.has(skill), `skills 包含无效或重复项 (${skill})`);
+    const parts = skill.split('/');
+    requireValue(parts[parts.length - 1] === 'SKILL.md', `skills 每项必须显式指向单个 SKILL.md 文件 (${skill})`);
+    checkFile(dir, 'skills', skill, /(?:^|\/)SKILL\.md$/);
+    seenSkills.add(skill);
+  }
   for (const panel of panels) {
     requireValue(text(panel?.type) && text(panel.title), '面板缺少 type 或 title');
     requireValue(!panelTypes.has(panel.type), `面板 type 重复或与内置面板冲突 (${panel.type})`);

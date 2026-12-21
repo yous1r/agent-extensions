@@ -175,6 +175,7 @@ export function summarizeContributes(manifest) {
     if (hasModule) jsPanelCount += 1;
     else if (hasHtml) htmlPanelCount += 1;
   }
+  const skillCount = Array.isArray(contributes.skills) ? contributes.skills.length : 0;
   return {
     hasEntry: typeof manifest.entry === 'string' && manifest.entry.trim().length > 0,
     hasAgentExtension: typeof contributes.agentExtension === 'string' && contributes.agentExtension.trim().length > 0,
@@ -182,6 +183,7 @@ export function summarizeContributes(manifest) {
     jsPanelCount,
     htmlPanelCount,
     chatOverlayCount: Array.isArray(contributes.chatOverlays) ? contributes.chatOverlays.length : 0,
+    ...(skillCount > 0 ? { skillCount } : {}),
   };
 }
 
@@ -348,6 +350,10 @@ export function validateReleaseManifest(data) {
   if (data.contributes.htmlPanelCount !== undefined) {
     requireValue(Number.isInteger(data.contributes.htmlPanelCount) && data.contributes.htmlPanelCount >= 0,
       'workbench-plugin.json contributes.htmlPanelCount 必须是非负整数');
+  }
+  if (data.contributes.skillCount !== undefined) {
+    requireValue(Number.isInteger(data.contributes.skillCount) && data.contributes.skillCount >= 0,
+      'workbench-plugin.json contributes.skillCount 必须是非负整数');
   }
   if (data.compatibility !== undefined) {
     validateCompatibility(data.compatibility, 'workbench-plugin.json compatibility');

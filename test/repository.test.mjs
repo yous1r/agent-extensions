@@ -67,6 +67,36 @@ test('校验不执行入口，发现错误时报告插件名和字段', t => {
   assert.throws(() => cli('link', 'demo'), /manifest.json/);
 });
 
+test('校验 contributes.skills 必须显式指向插件目录内的 SKILL.md 单文件', t => {
+  const { repo } = fixture(t);
+  const dir = createPlugin(repo, 'demo-skill', 'tool');
+  const manifestFile = join(dir, 'manifest.json');
+  const base = readPlugin(repo, 'demo-skill');
+  mkdirSync(join(dir, 'skills', 'smoke'), { recursive: true });
+  writeFileSync(join(dir, 'skills', 'smoke', 'SKILL.md'), '---\nname: smoke\ndescription: ok\n---\n# body\n');
+  writeFileSync(join(dir, 'skills', 'smoke', 'other.md'), '# other\n');
+
+  writeFileSync(manifestFile, JSON.stringify({
+    ...base,
+    contributes: { ...base.contributes, skills: ['skills/smoke/SKILL.md'] },
+  }));
+  assert.deepEqual(readPlugin(repo, 'demo-skill').contributes.skills, ['skills/smoke/SKILL.md']);
+
+  for (const [badSkills, pattern] of [
+    [['skills/smoke'], /SKILL\.md/],
+    [['skills/smoke/other.md'], /SKILL\.md/],
+    [['../outside/SKILL.md'], /skills/],
+    [['skills/missing/SKILL.md'], /ENOENT|文件/],
+    [['skills/smoke/SKILL.md', 'skills/smoke/SKILL.md'], /重复/],
+  ]) {
+    writeFileSync(manifestFile, JSON.stringify({
+      ...base,
+      contributes: { ...base.contributes, skills: badSkills },
+    }));
+    assert.throws(() => catalog(repo), pattern);
+  }
+});
+
 test('拒绝通过插件内部的目录链接指向外部入口', t => {
   const { repo, data } = fixture(t);
   const dir = createPlugin(repo, 'demo', 'service');
