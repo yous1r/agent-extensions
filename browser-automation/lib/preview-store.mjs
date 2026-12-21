@@ -3,7 +3,8 @@
  * - 目录：`<WB_ROOT>/plugin-state/browser-automation/sessions/<sessionId>/`；
  * - 发布协议：先原子写不可变 `frame-<instanceId>-<frameSeq>.jpg`，再原子替换 `state.json`
  *   作为唯一发布点，避免前端两个 HTTP 请求读到旧图配新状态；
- * - 仅保留当前与上一帧，自动回收更早的旧帧，停采或销毁时清理预览目录。
+ * - 保留最近若干帧（默认 8 帧）并自动回收更早的旧帧，避免客户端先读 state.json 再取帧时
+ *   因新帧快速推进导致目标帧被提前删除（404 闪烁）；停采或销毁时清理预览目录。
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -44,9 +45,10 @@ export function previewSessionDir(dataDir, sessionId) {
 
 export function createPreviewStore(dataDir, sessionId, instanceId) {
   const dir = previewSessionDir(dataDir, sessionId);
+  const MAX_RETAINED_FRAMES = 8;
   let frameSeq = 0;
   let lastFrameFile = null;
-  let prevFrameFile = null;
+  const recentFrameFiles = [];
   let closed = false;
 
   function ensureDir() {
@@ -55,7 +57,7 @@ export function createPreviewStore(dataDir, sessionId, instanceId) {
 
   function pruneOldFrames() {
     if (!existsSync(dir)) return;
-    const keep = new Set([lastFrameFile, prevFrameFile].filter(Boolean));
+    const keep = new Set(recentFrameFiles.filter(Boolean));
     try {
       for (const name of readdirSync(dir)) {
         if (!name.startsWith('frame-') || !name.endsWith('.jpg')) continue;
@@ -88,8 +90,9 @@ export function createPreviewStore(dataDir, sessionId, instanceId) {
       writeAtomicSync(join(dir, frameFile), jpegBuffer, 0o600);
       // 2) 再原子替换 state.json 作为唯一发布点
       frameSeq = nextSeq;
-      prevFrameFile = lastFrameFile;
       lastFrameFile = frameFile;
+      recentFrameFiles.push(frameFile);
+      while (recentFrameFiles.length > MAX_RETAINED_FRAMES) recentFrameFiles.shift();
       const fullState = {
         ...statePayload,
         sessionId,
@@ -119,7 +122,7 @@ export function createPreviewStore(dataDir, sessionId, instanceId) {
 
     clearFrames() {
       lastFrameFile = null;
-      prevFrameFile = null;
+      recentFrameFiles.length = 0;
       pruneOldFrames();
     },
 

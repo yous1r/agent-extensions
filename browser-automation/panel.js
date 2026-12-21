@@ -9,6 +9,8 @@
  *      维护短期观看租约（每 2s 续租），由后端按需启停 CDP Screencast；
  *   2) 每 700ms 轮询 `state.json`，仅当 `instanceId + frameSeq` 变化时用
  *      `window.workbench.apiBlob(...)` 拉取不可变 `frame-<instanceId>-<frameSeq>.jpg` 转 Blob URL；
+ * - 固定 DOM 骨架与持久 `<img>` 节点：元数据变化不销毁图像节点，新帧先预加载再替换 src，
+ *   避免每 700ms 重建 DOM 导致画面闪烁；
  * - 实例切换作废旧租约并清屏重申；切会话、隐藏、暂停或卸载立即停止轮询、取消在途请求、
  *   释放租约与 Blob URL；
  * - 操作按钮全采用纯 SVG 图标 + title / aria-label（无文字按钮）。
@@ -24,19 +26,44 @@ const { h } = wb;
 const PLUGIN_ID = 'browser-automation';
 const POLL_MS = 700;
 const RENEW_MS = 2000;
+// 自动化浏览器（无头/受控 Chrome）里打开 Workbench 自身时，若再启用预览面板会形成
+// “预览里套预览”的自反馈循环：每一帧更新都会改变页面从而触发下一帧，画面持续抖动。
+// 仅在最外层真实用户浏览器启用实时预览；自动化页面内只显示静态说明。
+const AUTOMATED_BROWSER = typeof navigator !== 'undefined' && Boolean(navigator.webdriver);
 
 function iconSvg(pathD) {
-  return h('svg', {
-    width: '14',
-    height: '14',
-    viewBox: '0 0 16 16',
-    fill: 'none',
-    stroke: 'currentColor',
-    'stroke-width': '1.4',
-    'stroke-linecap': 'round',
-    'stroke-linejoin': 'round',
-    'aria-hidden': 'true',
-  }, h('path', { d: pathD }));
+  return h(
+    'svg',
+    {
+      width: '14',
+      height: '14',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.4',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    h('path', { d: pathD }),
+  );
+}
+
+function stateSignature(s) {
+  if (!s) return '';
+  return JSON.stringify({
+    active: s.active,
+    livePreview: s.livePreview,
+    headed: s.headed,
+    isLocalHost: s.isLocalHost,
+    hostId: s.hostId,
+    consoleErrors: s.consoleErrors,
+    networkErrors: s.networkErrors,
+    blockedExternalRequests: s.blockedExternalRequests,
+    url: s.url,
+    title: s.title,
+    instanceId: s.instanceId,
+  });
 }
 
 function BrowserPreviewPanel(props) {
@@ -50,28 +77,77 @@ function BrowserPreviewPanel(props) {
 
   let currentObjectUrl = null;
   let renderedKey = '';
+  let panelDisposed = false;
+  const staleTimers = new Set();
 
-  function setFrameBlob(blob, key) {
-    const nextUrl = blob ? URL.createObjectURL(blob) : null;
-    const prev = currentObjectUrl;
-    currentObjectUrl = nextUrl;
-    renderedKey = key || '';
-    setFrameUrl(nextUrl);
-    if (prev) URL.revokeObjectURL(prev);
+  function scheduleRevoke(url, delayMs = 800) {
+    const timer = setTimeout(() => {
+      staleTimers.delete(timer);
+      if (url && url !== currentObjectUrl) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+    }, delayMs);
+    staleTimers.add(timer);
+  }
+
+  function clearFrameUrl() {
+    renderedKey = '';
+    setFrameUrl(null);
+    const old = currentObjectUrl;
+    currentObjectUrl = null;
+    if (old) scheduleRevoke(old, 0);
+  }
+
+  function setFrameBlob(blob, key, isStale) {
+    if (!blob) {
+      clearFrameUrl();
+      return;
+    }
+    const nextUrl = URL.createObjectURL(blob);
+    const preload = new Image();
+    preload.onload = () => {
+      if (panelDisposed || (isStale && isStale()) || renderedKey === key) {
+        URL.revokeObjectURL(nextUrl);
+        return;
+      }
+      const prev = currentObjectUrl;
+      currentObjectUrl = nextUrl;
+      renderedKey = key;
+      setFrameUrl(nextUrl);
+      if (prev) scheduleRevoke(prev, 800);
+    };
+    preload.onerror = () => {
+      URL.revokeObjectURL(nextUrl);
+    };
+    preload.src = nextUrl;
   }
 
   function clearDisplay() {
     setState(null);
     setErrorText('');
-    setFrameBlob(null, '');
+    clearFrameUrl();
   }
 
   onSettled(() => {
     const onVis = () => setDocVisible(document.visibilityState === 'visible');
     document.addEventListener('visibilitychange', onVis);
     return () => {
+      panelDisposed = true;
       document.removeEventListener('visibilitychange', onVis);
-      setFrameBlob(null, '');
+      for (const timer of staleTimers) clearTimeout(timer);
+      staleTimers.clear();
+      if (currentObjectUrl) {
+        try {
+          URL.revokeObjectURL(currentObjectUrl);
+        } catch {
+          // ignore
+        }
+        currentObjectUrl = null;
+      }
     };
   });
 
@@ -95,6 +171,7 @@ function BrowserPreviewPanel(props) {
       let inFlightAbort = null;
       let pollTimer = null;
       let renewTimer = null;
+      let lastStateSig = '';
 
       const base = `/api/plugin-state/${PLUGIN_ID}/sessions/${encodeURIComponent(sessionId)}`;
 
@@ -107,6 +184,9 @@ function BrowserPreviewPanel(props) {
       };
 
       if (!visible) {
+        return;
+      }
+      if (AUTOMATED_BROWSER) {
         return;
       }
 
@@ -154,53 +234,65 @@ function BrowserPreviewPanel(props) {
         if (inFlightAbort) inFlightAbort.abort();
         const ac = new AbortController();
         inFlightAbort = ac;
+        const isStale = () => disposed || seq !== pollSeq;
 
+        let snap;
         try {
-          const snap = await wb.api(`${base}/state.json`, { signal: ac.signal });
-          if (disposed || seq !== pollSeq) return;
-          if (!snap || snap.sessionId !== sessionId) return;
-
-          // 实例切换：作废旧租约、清屏并按新实例重新申请租约
-          if (leaseInstanceId && snap.instanceId && leaseInstanceId !== snap.instanceId) {
-            releaseLease();
-            setFrameBlob(null, '');
-            void acquireLease(snap.instanceId);
-          } else if (!leaseInstanceId && snap.instanceId) {
-            leaseInstanceId = snap.instanceId;
-          }
-
-          setErrorText('');
-          const frameFile = typeof snap.frameFile === 'string' ? snap.frameFile : '';
-          const frameKey = `${snap.instanceId || ''}:${snap.frameSeq || 0}:${frameFile}`;
-          if (snap.active && snap.livePreview && frameFile && frameKey !== renderedKey) {
-            if (!/^[a-zA-Z0-9._-]+$/.test(frameFile)) {
-              setState(snap);
-              return;
-            }
-            const blob = await wb.apiBlob(`${base}/${encodeURIComponent(frameFile)}`, { signal: ac.signal });
-            if (disposed || seq !== pollSeq) return;
-            setFrameBlob(blob, frameKey);
-            setState(snap);
-          } else {
-            if (!snap.active || !snap.livePreview) {
-              setFrameBlob(null, '');
-            }
-            setState(snap);
-          }
+          snap = await wb.api(`${base}/state.json`, { signal: ac.signal });
         } catch (err) {
-          if (disposed || seq !== pollSeq || ac.signal.aborted) return;
+          if (isStale() || ac.signal.aborted) return;
           const msg = err instanceof Error ? err.message : String(err);
           if (msg.includes('HTTP 404')) {
-            // 会话尚未启动浏览器或帧已回收：显示空闲态
-            setState(null);
-            setFrameBlob(null, '');
+            // 会话尚未启动浏览器：显示空闲态
+            if (lastStateSig !== '') {
+              lastStateSig = '';
+              setState(null);
+            }
+            clearFrameUrl();
             setErrorText('');
           } else {
             setErrorText(msg);
           }
+          return;
+        }
+        if (isStale() || !snap || snap.sessionId !== sessionId) return;
+
+        // 实例切换：作废旧租约、清屏并按新实例重新申请租约
+        if (leaseInstanceId && snap.instanceId && leaseInstanceId !== snap.instanceId) {
+          releaseLease();
+          clearFrameUrl();
+          void acquireLease(snap.instanceId);
+        } else if (!leaseInstanceId && snap.instanceId) {
+          leaseInstanceId = snap.instanceId;
+        }
+
+        setErrorText('');
+        const sig = stateSignature(snap);
+        if (sig !== lastStateSig) {
+          lastStateSig = sig;
+          setState(snap);
+        }
+
+        const frameFile = typeof snap.frameFile === 'string' ? snap.frameFile : '';
+        const frameKey = `${snap.instanceId || ''}:${snap.frameSeq || 0}:${frameFile}`;
+        if (snap.active && snap.livePreview && frameFile && frameKey !== renderedKey) {
+          if (!/^[a-zA-Z0-9._-]+$/.test(frameFile)) return;
+          try {
+            const blob = await wb.apiBlob(`${base}/${encodeURIComponent(frameFile)}`, { signal: ac.signal });
+            if (isStale()) return;
+            setFrameBlob(blob, frameKey, isStale);
+          } catch (err) {
+            if (isStale() || ac.signal.aborted) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            // 帧文件在轮询间隙被更新的帧回收（404）时保留上一帧画面，等下次轮询重试，不清屏不闪回占位
+            if (!msg.includes('HTTP 404')) setErrorText(msg);
+          }
+        } else if (!snap.active || !snap.livePreview) {
+          if (renderedKey !== '') clearFrameUrl();
         }
       };
 
+      // 从暂停/隐藏恢复时不强制清掉旧帧，但重新拉一次状态
       void acquireLease(null).then(() => pollOnce());
       pollTimer = window.setInterval(() => void pollOnce(), POLL_MS);
       renewTimer = window.setInterval(() => void renewLease(), RENEW_MS);
@@ -224,6 +316,84 @@ function BrowserPreviewPanel(props) {
     },
   );
 
+  const showImage = () => {
+    if (AUTOMATED_BROWSER) return false;
+    if (!props.tab?.sessionId || paused() || errorText()) return false;
+    const s = state();
+    return Boolean(s && s.active && s.livePreview && frameUrl());
+  };
+
+  const placeholderText = () => {
+    if (AUTOMATED_BROWSER) return '自动化浏览器内不显示实时预览（避免自预览递归）';
+    if (!props.tab?.sessionId) return '请先发起会话后再查看浏览器实时预览';
+    if (paused()) return '实时预览已暂停（后端已停止推帧），点击上方播放图标恢复';
+    if (errorText()) return errorText();
+    const s = state();
+    if (!s || !s.active) {
+      return '当前会话尚未启动浏览器。当 AI 调用 browser_navigate / browser_smoke_check 时画面将自动出现。';
+    }
+    if (!s.livePreview) {
+      return '轻量实时预览已关闭。可在「设置 → 插件与扩展 → 网页自动化 → 插件配置」中开启 livePreview。';
+    }
+    if (!frameUrl()) return '等待首帧画面…';
+    return '';
+  };
+
+  // 持久 DOM 骨架：<img> 节点创建一次，只更新 src 属性，避免状态轮询重建节点导致闪屏
+  const placeholderEl = h(
+    'div',
+    {
+      style: {
+        color: 'var(--text-dim)',
+        'text-align': 'center',
+        'line-height': '1.6',
+        padding: '0 12px',
+      },
+    },
+    () => placeholderText(),
+  );
+
+  const imageEl = h('img', {
+    alt: '浏览器实时预览帧',
+    src: () => frameUrl() || undefined,
+    hidden: () => !showImage(),
+    style: {
+      'max-width': '100%',
+      'max-height': '100%',
+      'object-fit': 'contain',
+      'border-radius': '4px',
+    },
+  });
+
+  const metaEl = h(
+    'div',
+    {
+      class: 'mono',
+      style: {
+        padding: '6px 8px',
+        'border-radius': '6px',
+        border: '1px solid var(--border-soft)',
+        background: 'var(--bg-panel)',
+        overflow: 'hidden',
+        'text-overflow': 'ellipsis',
+        'white-space': 'nowrap',
+      },
+      hidden: () => {
+        const s = state();
+        return !s || !s.active;
+      },
+      title: () => {
+        const s = state();
+        return s && s.active ? `${s.title || ''} ${s.url || ''}` : '';
+      },
+    },
+    () => {
+      const s = state();
+      if (!s || !s.active) return '';
+      return `${s.title ? `${s.title} — ` : ''}${s.url || '(已隐藏/脱敏)'}`;
+    },
+  );
+
   return h(
     'div',
     {
@@ -239,7 +409,6 @@ function BrowserPreviewPanel(props) {
         'font-size': '12px',
       },
     },
-    // 顶部栏：模式/宿主徽标 + 暂停/恢复与手动刷新纯图标按钮
     h(
       'div',
       {
@@ -297,32 +466,11 @@ function BrowserPreviewPanel(props) {
         ),
       ),
     ),
-    // URL 与标题栏
-    () => {
-      const s = state();
-      if (!s || !s.active) return null;
-      return h(
-        'div',
-        {
-          class: 'mono',
-          style: {
-            padding: '6px 8px',
-            'border-radius': '6px',
-            border: '1px solid var(--border-soft)',
-            background: 'var(--bg-panel)',
-            overflow: 'hidden',
-            'text-overflow': 'ellipsis',
-            'white-space': 'nowrap',
-          },
-          title: `${s.title || ''} ${s.url || ''}`,
-        },
-        `${s.title ? `${s.title} — ` : ''}${s.url || '(已隐藏/脱敏)'}`,
-      );
-    },
-    // 主画面区
+    metaEl,
     h(
       'div',
       {
+        class: 'wb-browser-preview-stage',
         style: {
           flex: '1',
           'min-height': '160px',
@@ -336,42 +484,8 @@ function BrowserPreviewPanel(props) {
           padding: '8px',
         },
       },
-      () => {
-        if (!props.tab?.sessionId) {
-          return h('div', { style: { color: 'var(--text-dim)', 'text-align': 'center' } }, '请先发起会话后再查看浏览器实时预览');
-        }
-        if (paused()) {
-          return h('div', { style: { color: 'var(--text-dim)', 'text-align': 'center' } }, '实时预览已暂停（后端已停止推帧），点击上方播放图标恢复');
-        }
-        if (errorText()) {
-          return h('div', { style: { color: 'var(--danger)', 'text-align': 'center' } }, errorText());
-        }
-        const s = state();
-        if (!s || !s.active) {
-          return h('div', { style: { color: 'var(--text-dim)', 'text-align': 'center', 'line-height': '1.6' } }, '当前会话尚未启动浏览器。当 AI 调用 browser_navigate / browser_smoke_check 时画面将自动出现。');
-        }
-        if (!s.livePreview) {
-          return h(
-            'div',
-            { style: { color: 'var(--text-dim)', 'text-align': 'center', 'line-height': '1.6' } },
-            '轻量实时预览已关闭。可在「设置 → 插件与扩展 → 网页自动化 → 插件配置」中开启 livePreview。',
-          );
-        }
-        const url = frameUrl();
-        if (!url) {
-          return h('div', { style: { color: 'var(--text-dim)' } }, '等待首帧画面…');
-        }
-        return h('img', {
-          src: url,
-          alt: '浏览器实时预览帧',
-          style: {
-            'max-width': '100%',
-            'max-height': '100%',
-            'object-fit': 'contain',
-            'border-radius': '4px',
-          },
-        });
-      },
+      placeholderEl,
+      imageEl,
     ),
   );
 }

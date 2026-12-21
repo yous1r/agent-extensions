@@ -323,6 +323,8 @@ function createManagedInstance({
   let activeViewers = 0;
   let screencastRunning = false;
   let lastFrameWriteAt = 0;
+  let capturingPreview = false;
+  let seedCaptureTimer = null;
   let idleTimer = null;
 
   const consoleLogs = [];
@@ -392,11 +394,58 @@ function createManagedInstance({
     };
   }
 
+  async function capturePreviewFrameNow(isStale = () => false) {
+    if (closed || !screencastRunning || !activePageSessionId || browser.cdp.closed) return;
+    if (!currentCfg.livePreview || activeViewers <= 0 || capturingPreview) return;
+    capturingPreview = true;
+    try {
+      const width = Math.max(1, viewport.width);
+      const height = Math.max(1, viewport.height);
+      const scale = Math.min(1, Math.max(0.1, currentCfg.previewMaxWidth / width));
+      const params = {
+        format: 'jpeg',
+        quality: Math.max(20, Math.min(90, Math.trunc(currentCfg.previewQuality))),
+        ...(scale < 0.999 ? { clip: { x: 0, y: 0, width, height, scale } } : {}),
+      };
+      const shot = await browser.cdp.send('Page.captureScreenshot', params, activePageSessionId, {
+        timeoutMs: 5000,
+      });
+      if (isStale() || closed || !screencastRunning || !currentCfg.livePreview || activeViewers <= 0) return;
+      const buf = Buffer.from(String(shot?.data || ''), 'base64');
+      if (buf.byteLength > 0) {
+        lastFrameWriteAt = Date.now();
+        previewStore.publishFrameAndState(buf, stateSnapshotPayload());
+      }
+    } catch {
+      // 种子截图失败不影响后续 Screencast 推帧
+    } finally {
+      capturingPreview = false;
+    }
+  }
+
+  function clearSeedCapture() {
+    if (seedCaptureTimer) {
+      clearTimeout(seedCaptureTimer);
+      seedCaptureTimer = null;
+    }
+  }
+
+  function scheduleSeedCapture(delayMs = 0) {
+    clearSeedCapture();
+    if (closed || !screencastRunning || !currentCfg.livePreview || activeViewers <= 0) return;
+    seedCaptureTimer = setTimeout(() => {
+      seedCaptureTimer = null;
+      void capturePreviewFrameNow();
+    }, Math.max(0, delayMs));
+    seedCaptureTimer.unref?.();
+  }
+
   async function syncScreencast() {
     if (closed || !activePageSessionId || browser.cdp.closed) return;
     const shouldRun = Boolean(currentCfg.livePreview) && activeViewers > 0;
     if (shouldRun && !screencastRunning) {
       screencastRunning = true;
+      let started = false;
       try {
         await browser.cdp.send(
           'Page.startScreencast',
@@ -409,12 +458,20 @@ function createManagedInstance({
           activePageSessionId,
           { timeoutMs: 5000 },
         );
+        started = true;
       } catch {
         screencastRunning = false;
       }
       previewStore.publishStateOnly(stateSnapshotPayload());
+      if (started) {
+        // 页面已加载完成后观看者才接入时，Page.startScreencast 在静止页上不会主动推首帧；
+        // 先主动截一帧种子图，并在短延迟后再取一帧，保证面板立即可见。
+        void capturePreviewFrameNow();
+        scheduleSeedCapture(350);
+      }
     } else if (!shouldRun && screencastRunning) {
       screencastRunning = false;
+      clearSeedCapture();
       await browser.cdp
         .send('Page.stopScreencast', {}, activePageSessionId, { timeoutMs: 3000 })
         .catch(() => {});
@@ -437,6 +494,18 @@ function createManagedInstance({
           scrubbedMetaTitle = '';
           documentGeneration += 1;
           invalidateRefs();
+          if (screencastRunning && activeViewers > 0) {
+            scheduleSeedCapture(450);
+          }
+        }
+      }),
+    );
+
+    unsubs.push(
+      browser.cdp.on('Page.loadEventFired', (_params, sid) => {
+        if (sid !== activePageSessionId) return;
+        if (screencastRunning && activeViewers > 0) {
+          scheduleSeedCapture(150);
         }
       }),
     );
@@ -733,6 +802,7 @@ function createManagedInstance({
           }
         }
         cleanupHooks.clear();
+        clearSeedCapture();
         activeRefs.clear();
         screencastRunning = false;
 
