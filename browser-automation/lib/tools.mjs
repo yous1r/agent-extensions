@@ -173,24 +173,52 @@ async function resolveElementCenter(session, { ref, selector }, signal) {
   return { backendNodeId, x, y };
 }
 
+const INPUT_DISPATCH_TIMEOUT_MS = 10_000;
+
+async function withDialogPolicy(session, params, fn) {
+  const hasPolicy = params?.dialogAction === 'accept' || params?.dialogAction === 'dismiss';
+  const beforeLen = Array.isArray(session.dialogEvents) ? session.dialogEvents.length : 0;
+  if (hasPolicy && typeof session.setNextDialogPolicy === 'function') {
+    session.setNextDialogPolicy({
+      action: params.dialogAction,
+      promptText: typeof params.dialogPromptText === 'string' ? params.dialogPromptText : undefined,
+    });
+  }
+  try {
+    const result = await fn();
+    const dialogs = Array.isArray(session.dialogEvents) ? session.dialogEvents.slice(beforeLen) : [];
+    return { result, dialogs };
+  } finally {
+    if (hasPolicy && typeof session.setNextDialogPolicy === 'function') {
+      session.setNextDialogPolicy(null);
+    }
+  }
+}
+
+function formatDialogSummary(dialogs) {
+  if (!Array.isArray(dialogs) || dialogs.length === 0) return '';
+  const items = dialogs.map(d => `[${d.type}/${d.action}] ${d.message || '(空)'}`);
+  return `\n触发弹窗（已自动处理）: ${items.join(' | ')}`;
+}
+
 async function clickTarget(session, target, signal) {
   const { backendNodeId, x, y } = await resolveElementCenter(session, target, signal);
   const cdp = session.browser.cdp;
   const sid = session.pageSessionId;
   // 派发前再次检查取消，派发后若中途取消需明确告知结果不确定
   if (signal?.aborted) throw new Error('操作已取消（尚未派发点击）');
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sid, { timeoutMs: 5000, signal });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sid, { timeoutMs: INPUT_DISPATCH_TIMEOUT_MS, signal });
   await cdp.send(
     'Input.dispatchMouseEvent',
     { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
     sid,
-    { timeoutMs: 5000, signal },
+    { timeoutMs: INPUT_DISPATCH_TIMEOUT_MS, signal },
   );
   await cdp.send(
     'Input.dispatchMouseEvent',
     { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
     sid,
-    { timeoutMs: 5000, signal },
+    { timeoutMs: INPUT_DISPATCH_TIMEOUT_MS, signal },
   );
   return { backendNodeId, x: Math.round(x), y: Math.round(y) };
 }
@@ -253,8 +281,8 @@ async function sendKeyPress(session, keySpec, signal) {
     ArrowUp: { code: 'ArrowUp', windowsVirtualKeyCode: 38 },
   };
   const info = keyMap[key] ?? { code: key.length === 1 ? `Key${key.toUpperCase()}` : key, text: key.length === 1 && modifiers === 0 ? key : undefined };
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, modifiers, ...info }, sid, { timeoutMs: 5000, signal });
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers, ...info }, sid, { timeoutMs: 5000, signal });
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, modifiers, ...info }, sid, { timeoutMs: INPUT_DISPATCH_TIMEOUT_MS, signal });
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers, ...info }, sid, { timeoutMs: INPUT_DISPATCH_TIMEOUT_MS, signal });
 }
 
 async function captureSnapshotWithBudget(session, scrub, overheadBytes, maxBytesOverride, signal) {
@@ -421,13 +449,21 @@ export function createBrowserTools({ manager, getHost }) {
         properties: {
           ref: { type: 'string', description: '来自最新 browser_snapshot 的短引用（如 @e1）' },
           selector: { type: 'string', description: 'CSS 选择器（无 ref 时使用）' },
+          dialogAction: { type: 'string', enum: ['accept', 'dismiss'], description: '可选：本次点击若触发 alert/confirm/prompt 弹窗时的处理动作（默认 alert 确认、confirm/prompt 取消）' },
+          dialogPromptText: { type: 'string', description: '可选：dialogAction=accept 且触发 prompt 弹窗时填入的文本' },
         },
       },
       async execute(_id, params, signal) {
         return withSafeTool(async ({ hostCtx, scrub }) => {
           const session = await manager.ensureSession(hostCtx);
-          const pos = await clickTarget(session, { ref: params?.ref, selector: params?.selector }, signal);
-          return safeTextResult(scrub, `已点击目标 ${params?.ref || params?.selector}（坐标 ${pos.x}, ${pos.y}）`, pos);
+          const { result: pos, dialogs } = await withDialogPolicy(session, params, () =>
+            clickTarget(session, { ref: params?.ref, selector: params?.selector }, signal),
+          );
+          return safeTextResult(
+            scrub,
+            `已点击目标 ${params?.ref || params?.selector}（坐标 ${pos.x}, ${pos.y}）${formatDialogSummary(dialogs)}`,
+            { ...pos, dialogs },
+          );
         });
       },
     },
@@ -483,8 +519,8 @@ export function createBrowserTools({ manager, getHost }) {
             const { backendNodeId } = await resolveElementCenter(session, { ref: params?.ref, selector: params?.selector }, signal);
             await session.browser.cdp.send('DOM.focus', { backendNodeId }, session.pageSessionId, { timeoutMs: 5000, signal });
           }
-          await sendKeyPress(session, params.key, signal);
-          return safeTextResult(scrub, `已发送按键 ${params.key}`);
+          const { dialogs } = await withDialogPolicy(session, params, () => sendKeyPress(session, params.key, signal));
+          return safeTextResult(scrub, `已发送按键 ${params.key}${formatDialogSummary(dialogs)}`, { dialogs });
         });
       },
     },

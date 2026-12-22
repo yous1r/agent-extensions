@@ -297,3 +297,129 @@ test('tools：强制 PII 脱敏三态、16 KiB 预算硬上限、独立授权门
   assert.ok(pruned.removed >= 1);
   assert.equal(existsSync(oldPath), false);
 });
+
+test('browser_click 触发原生 JS 弹窗时自动处理且不超时，dialogAction 仅对当次生效并脱敏汇报', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'wb-browser-dialog-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  const listeners = new Map();
+  const dialogHandled = [];
+  let pendingDialogResolve = null;
+  let closed = false;
+  let nextDialogType = 'confirm';
+  let nextDialogMsg = '确定删除 {{PHONE_um3zzzsc}}？';
+
+  const emit = (event, params, sid = 'ps-dialog') => {
+    for (const cb of listeners.get(event) ?? []) cb(params, sid);
+  };
+
+  const cdp = {
+    get closed() {
+      return closed;
+    },
+    async send(method, params = {}) {
+      if (method === 'Target.getTargets') {
+        return { targetInfos: [{ targetId: 't-dialog', type: 'page', title: 'Dialog', url: 'http://localhost:5173/' }] };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: 'ps-dialog' };
+      if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+      if (method === 'DOM.querySelector') return { nodeId: 2 };
+      if (method === 'DOM.describeNode') return { node: { backendNodeId: 301 } };
+      if (method === 'DOM.getBoxModel') {
+        return { model: { content: [10, 10, 110, 10, 110, 50, 10, 50] } };
+      }
+      if (method === 'Page.handleJavaScriptDialog') {
+        dialogHandled.push(params);
+        if (pendingDialogResolve) {
+          const r = pendingDialogResolve;
+          pendingDialogResolve = null;
+          r({});
+        }
+        return {};
+      }
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+        // 模拟真实 Chrome：mouseReleased 触发 window.confirm/alert 后，只有收到 Page.handleJavaScriptDialog 才会返回
+        return new Promise(resolve => {
+          pendingDialogResolve = resolve;
+          queueMicrotask(() => {
+            emit('Page.javascriptDialogOpening', {
+              type: nextDialogType,
+              message: nextDialogMsg,
+              defaultPrompt: '',
+            });
+          });
+        });
+      }
+      return {};
+    },
+    on(event, cb) {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add(cb);
+      return () => set.delete(cb);
+    },
+    onClose() {
+      return () => {};
+    },
+    close() {
+      closed = true;
+    },
+  };
+
+  const manager = createBrowserSessionManager({
+    discoverBrowserImpl: () => '/mock/chrome',
+    launchBrowserImpl: async () => ({
+      pid: 777777,
+      cdp,
+      close: async () => {
+        closed = true;
+      },
+    }),
+  });
+
+  const hostCtx = {
+    dataDir,
+    hostId: 'local',
+    hostOs: process.platform,
+    isLocalHost: true,
+    projectPath: dataDir,
+    getSessionId: () => 'sess-dialog-test',
+    scrubTextRequired: async text => text.replace(/{{PHONE_um3zzzsc}}/g, '{{PHONE_1}}'),
+  };
+
+  const byName = new Map(createBrowserTools({ manager, getHost: () => hostCtx }).map(tool => [tool.name, tool]));
+  const call = (name, params = {}) => byName.get(name).execute('call-d', params);
+
+  // 1) 默认策略：confirm 应自动取消（accept=false），不阻塞超时，且弹窗文本经过 PII 脱敏
+  const res1 = await call('browser_click', { selector: '#delete-btn' });
+  assert.notEqual(res1.isError, true);
+  assert.deepEqual(dialogHandled[0], { accept: false });
+  assert.match(res1.content[0].text, /\[confirm\/dismissed\]/);
+  assert.ok(res1.content[0].text.includes('{{PHONE_1}}'));
+  assert.ok(!res1.content[0].text.includes('{{PHONE_um3zzzsc}}'));
+
+  // 2) 显式指定 dialogAction='accept'：本次应确认（accept=true）
+  const res2 = await call('browser_click', { selector: '#delete-btn', dialogAction: 'accept' });
+  assert.notEqual(res2.isError, true);
+  assert.deepEqual(dialogHandled[1], { accept: true });
+  assert.match(res2.content[0].text, /\[confirm\/accepted\]/);
+
+  // 3) 下一次未传 dialogAction：必须自动复位为默认策略（confirm -> accept=false）
+  const res3 = await call('browser_click', { selector: '#delete-btn' });
+  assert.notEqual(res3.isError, true);
+  assert.deepEqual(dialogHandled[2], { accept: false });
+
+  // 4) alert 默认应自动确认（accept=true）
+  nextDialogType = 'alert';
+  nextDialogMsg = '操作完成';
+  const res4 = await call('browser_click', { selector: '#info-btn' });
+  assert.notEqual(res4.isError, true);
+  assert.deepEqual(dialogHandled[3], { accept: true });
+  assert.match(res4.content[0].text, /\[alert\/accepted\]/);
+
+  await call('browser_close', {});
+});
+

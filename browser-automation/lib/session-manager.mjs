@@ -339,10 +339,12 @@ function createManagedInstance({
 
   const consoleLogs = [];
   const networkLogs = [];
+  const dialogEvents = [];
   const pendingRequests = new Map(); // requestId -> entry
   const inflightHttpIds = new Set();
   const activeRefs = new Map();
   const cleanupHooks = new Set();
+  let nextDialogPolicy = null; // { action: 'accept' | 'dismiss', promptText?: string } | null
 
   function resetIdleTimer() {
     if (idleTimer) clearTimeout(idleTimer);
@@ -621,6 +623,35 @@ function createManagedInstance({
     );
 
     unsubs.push(
+      browser.cdp.on('Page.javascriptDialogOpening', (params, sid) => {
+        if (sid !== activePageSessionId) return;
+        const type = String(params.type || 'alert');
+        const message = String(params.message || '').slice(0, 1000);
+        const policy = nextDialogPolicy;
+        // 默认策略：alert 确认，confirm / prompt / beforeunload 取消（fail-safe，避免误触破坏性操作）
+        const accept = policy ? policy.action === 'accept' : type === 'alert';
+        const handleParams = { accept };
+        if (accept && type === 'prompt') {
+          const text = typeof policy?.promptText === 'string'
+            ? policy.promptText
+            : typeof params.defaultPrompt === 'string'
+              ? params.defaultPrompt
+              : '';
+          handleParams.promptText = text;
+        }
+        pushRing(dialogEvents, {
+          type,
+          message,
+          action: accept ? 'accepted' : 'dismissed',
+          ts: Date.now(),
+        });
+        void browser.cdp
+          .send('Page.handleJavaScriptDialog', handleParams, activePageSessionId, { timeoutMs: 3000 })
+          .catch(() => {});
+      }),
+    );
+
+    unsubs.push(
       browser.cdp.on('Page.screencastFrame', (params, sid) => {
         if (sid !== activePageSessionId) return;
         // 立刻 ack 防止 Chromium 停止推后续帧
@@ -673,6 +704,7 @@ function createManagedInstance({
       browser.cdp.send('Network.enable', {}, pageSid),
       browser.cdp.send('DOM.enable', {}, pageSid),
       browser.cdp.send('Accessibility.enable', {}, pageSid),
+      browser.cdp.send('Page.bringToFront', {}, pageSid).catch(() => {}),
       browser.cdp.send(
         'Emulation.setDeviceMetricsOverride',
         { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false },
@@ -696,7 +728,12 @@ function createManagedInstance({
     activeRefs,
     consoleLogs,
     networkLogs,
+    dialogEvents,
     inflightHttpIds,
+
+    setNextDialogPolicy(policy) {
+      nextDialogPolicy = policy ?? null;
+    },
 
     get closed() {
       return closed;
