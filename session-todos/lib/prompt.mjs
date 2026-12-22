@@ -42,11 +42,13 @@ export function formatTodoContextBlock(state, opts = {}) {
   }
 
   const headLines = [
-    '【当前会话待办（系统实时同步，请按此推进并在状态变化时及时调用 todo_write 更新）】',
+    '【当前会话待办（系统实时同步；状态变化立即调用 todo_write，输出最终答复前必须调用 todo_write 完成收尾更新）】',
     `进度：已完成 ${counts.completed} / 共 ${counts.total}（进行中 ${counts.inProgress}，待办 ${counts.pending}）`,
   ];
   if (opts.danglingInProgress === true && counts.inProgress > 0) {
-    headLines.push('⚠ 上一轮结束时仍有任务处于「进行中」，请先核实进展并更新待办状态。');
+    headLines.push(
+      '⚠ 上一轮结束时仍有任务处于「进行中」：若本轮确认完成必须立即调用 todo_write 标为 completed 后再答复，禁止只口头声称完成。',
+    );
   }
 
   const fullBody = [...headLines, ...state.items.map(formatLine)].join('\n');

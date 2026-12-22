@@ -111,7 +111,9 @@ test('formatTodoContextBlock 支持未完成锚定、悬空提醒、超预算折
   const block = formatTodoContextBlock(activeState, { danglingInProgress: true });
   assert.ok(block);
   assert.match(block, /已完成 1 \/ 共 3/);
+  assert.match(block, /输出最终答复前必须调用 todo_write/);
   assert.match(block, /上一轮结束时仍有任务处于「进行中」/);
+  assert.match(block, /禁止只口头声称完成/);
   assert.match(block, /\[>\] t2: 实现插件 \(进行中\)/);
 
   const doneBlock = formatTodoContextBlock({
@@ -155,6 +157,10 @@ test('extension.mjs 端到端：todo_write 落盘通知 + context 注入脱敏 +
   try {
     const todoTool = tools.get('todo_write');
     assert.ok(todoTool, '应该注册 todo_write 工具');
+    assert.ok(
+      todoTool.promptGuidelines.some((line) => line.includes('收尾硬约束') && line.includes('输出最终答复前') && line.includes('实际调用 todo_write')),
+      '工具提示词必须包含最终答复前的 todo_write 收尾硬约束',
+    );
     const ctx = { sessionManager: { getSessionId: () => sid } };
 
     const res = await todoTool.execute(
@@ -189,7 +195,9 @@ test('extension.mjs 端到端：todo_write 落盘通知 + context 注入脱敏 +
     assert.match(injected, /当前会话待办/);
     assert.match(injected, /\{\{API_KEY_12345678\}\}/);
     assert.ok(!injected.includes('SECRET_KEY'), '注入待办前必须经过 PII 脱敏');
+    assert.match(injected, /输出最终答复前必须调用 todo_write/);
     assert.match(injected, /上一轮结束时仍有任务处于「进行中」/);
+    assert.match(injected, /禁止只口头声称完成/);
     assert.match(injected, /继续下一步$/);
     assert.equal(observed.length, 1);
     assert.equal(typeof observed[0], 'string', 'observeText 只能收到已脱敏的字符串而不是 Promise');

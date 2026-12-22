@@ -91,6 +91,7 @@ export default function sessionTodosExtension(pi) {
       '面对多步骤开发、功能实现、重构或复杂排查时，先调用 todo_write 拆解清晰可验证的待办清单；简单问答或单步查询无需创建待办。',
       '严格按待办逐步推进：同一时刻仅保留 1 项 in_progress，完成并验证通过后立即调用 todo_write 标为 completed，再开始下一项；禁止跳过验证或在结尾一次性全部勾选。',
       '若上下文出现【当前会话待办】，必须以该清单为权威进度继续推进，确保所有任务与验收项落完。',
+      '收尾硬约束：输出最终答复前必须核对待办状态并实际调用 todo_write；已执行且验证通过的任务必须标为 completed，未完成任务保留 pending/in_progress 并说明原因。禁止仅在思考或正文里声称“已标记完成”而不调用 todo_write，禁止带着仍为 in_progress 的已完成任务直接结束本轮。',
     ],
     parameters: TODO_WRITE_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
