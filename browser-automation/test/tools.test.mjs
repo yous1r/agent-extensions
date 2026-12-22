@@ -17,6 +17,7 @@ function createMockBrowserHarness() {
   let clickCount = 0;
   let fillValues = [];
   let closed = false;
+  let navigateHandler = null;
 
   const emit = (event, params, sid = 'ps-1') => {
     for (const cb of listeners.get(event) ?? []) cb(params, sid);
@@ -33,6 +34,7 @@ function createMockBrowserHarness() {
       if (method === 'Target.attachToTarget') return { sessionId: 'ps-1' };
       if (method === 'Target.createTarget') return { targetId: 't-second' };
       if (method === 'Page.navigate') {
+        if (typeof navigateHandler === 'function') return navigateHandler(params, emit);
         pageUrl = params.url;
         emit('Page.frameNavigated', { frame: { id: 'main', url: pageUrl } });
         return { frameId: 'main' };
@@ -118,6 +120,10 @@ function createMockBrowserHarness() {
     emit,
     getClickCount: () => clickCount,
     getFillValues: () => fillValues,
+    getPageUrl: () => pageUrl,
+    setNavigateHandler: handler => {
+      navigateHandler = typeof handler === 'function' ? handler : null;
+    },
   };
 }
 
@@ -423,3 +429,113 @@ test('browser_click 触发原生 JS 弹窗时自动处理且不超时，dialogAc
   await call('browser_close', {});
 });
 
+test('browser_navigate / browser_smoke_check：下载链接触发 ERR_ABORTED 时识别为下载成功、脱敏文件名并剔除网络误报', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'wb-browser-download-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  const harness = createMockBrowserHarness();
+  const manager = createBrowserSessionManager({
+    discoverBrowserImpl: () => '/mock/chrome',
+    launchBrowserImpl: harness.launchBrowserImpl,
+  });
+  const hostCtx = {
+    dataDir,
+    hostId: 'local',
+    hostOs: process.platform,
+    isLocalHost: true,
+    projectPath: dataDir,
+    getSessionId: () => 'sess-download-test',
+    scrubTextRequired: async text => text.replace(/{{PHONE_um3zzzsc}}/g, '{{PHONE_1}}'),
+  };
+  const toolList = createBrowserTools({ manager, getHost: () => hostCtx });
+  const byName = new Map(toolList.map(tool => [tool.name, tool]));
+  const call = (name, params = {}) => byName.get(name).execute('call-dl', params);
+
+  let mode = 'download-with-disposition';
+  let seq = 0;
+  harness.setNavigateHandler((params, emit) => {
+    const url = String(params.url || '');
+    if (mode === 'real-failure') {
+      return { frameId: 'main', errorText: 'net::ERR_ABORTED' };
+    }
+    const requestId = `req-dl-${++seq}`;
+    const guid = `dl-${seq}`;
+    const filename = `host-core-v0.3.0 {{PHONE_um3zzzsc}} ${seq}.tar.gz`;
+    emit('Network.requestWillBeSent', { requestId, type: 'Document', request: { url, method: 'GET' } });
+    const headers = { 'content-type': 'application/octet-stream' };
+    if (mode === 'download-with-disposition') {
+      headers['content-disposition'] = `attachment; filename="host-core-v0.3.0-${seq}.tar.gz"`;
+    }
+    emit('Network.responseReceived', {
+      requestId,
+      type: 'Document',
+      response: { url, status: 200, mimeType: 'application/octet-stream', headers },
+    });
+    emit('Network.loadingFailed', { requestId, errorText: 'net::ERR_ABORTED', canceled: true, type: 'Document' });
+    queueMicrotask(() => {
+      emit('Page.downloadWillBegin', { frameId: 'main', guid, url, suggestedFilename: filename });
+      emit('Page.downloadProgress', { guid, state: 'inProgress', receivedBytes: 10, totalBytes: 20 });
+      emit('Page.downloadProgress', { guid, state: 'completed', receivedBytes: 20, totalBytes: 20 });
+    });
+    if (mode === 'download-no-flag') {
+      return { frameId: 'main', errorText: 'net::ERR_ABORTED' };
+    }
+    return { frameId: 'main', errorText: 'net::ERR_ABORTED', isDownload: true };
+  });
+
+  // 1) 新版 Chromium：Page.navigate 返回 isDownload + net::ERR_ABORTED，实际下载成功，不能报错
+  const dl1 = await call('browser_navigate', {
+    url: 'http://localhost:5173/releases/download/v0.3.0/host-core-v0.3.0-aarch64-unknown-linux-musl.tar.gz',
+    waitUntil: 'domcontentloaded',
+    timeoutMs: 30_000,
+  });
+  assert.notEqual(dl1.isError, true, dl1.content[0].text);
+  const text1 = dl1.content[0].text;
+  assert.match(text1, /已触发浏览器下载/);
+  assert.ok(text1.includes('host-core-v0.3.0 {{PHONE_1}} 1.tar.gz'));
+  assert.ok(!text1.includes('{{PHONE_um3zzzsc}}'));
+  assert.match(text1, /下载状态: 已完成/);
+  assert.equal(dl1.details.download, true);
+  // 下载导航不得改变当前页面 URL，也不得误走页面元数据/白屏等待
+  assert.equal(harness.getPageUrl(), 'http://localhost:5173/');
+  assert.ok(!text1.includes('已打开页面'));
+
+  const session = manager.getSession('sess-download-test');
+  const rec1 = session.networkLogs.at(-1);
+  assert.equal(rec1.failed, false);
+  assert.equal(rec1.errorType, 'download');
+  const netFailed = await call('browser_network', { failedOnly: true });
+  assert.match(netFailed.content[0].text, /网络请求记录为空/);
+  const netAll = await call('browser_network', {});
+  assert.match(netAll.content[0].text, /\[download\]/);
+
+  // 2) 旧版缺少 isDownload 且无 Content-Disposition：靠下载事件兜底确认并回补网络归类
+  mode = 'download-no-flag';
+  const dl2 = await call('browser_navigate', {
+    url: 'http://localhost:5173/releases/download/v0.3.0/host-core-v0.3.0-x86_64-unknown-linux-musl.tar.gz',
+  });
+  assert.notEqual(dl2.isError, true, dl2.content[0].text);
+  assert.match(dl2.content[0].text, /已触发浏览器下载/);
+  assert.ok(dl2.content[0].text.includes('{{PHONE_1}}'));
+  assert.match(dl2.content[0].text, /下载状态: 已完成/);
+  const rec2 = session.networkLogs.at(-1);
+  assert.equal(rec2.failed, false);
+  assert.equal(rec2.errorType, 'download');
+
+  // 3) browser_smoke_check 打开下载链接同样不得误报失败，并明确跳过页面巡检
+  mode = 'download-with-disposition';
+  const smokeDl = await call('browser_smoke_check', {
+    url: 'http://localhost:5173/releases/download/v0.3.0/host-core-v0.3.0-x86_64-pc-windows-msvc.zip',
+  });
+  assert.notEqual(smokeDl.isError, true, smokeDl.content[0].text);
+  assert.match(smokeDl.content[0].text, /已触发浏览器下载/);
+  assert.match(smokeDl.content[0].text, /已跳过白屏检测/);
+
+  // 4) 普通导航的真实 net::ERR_ABORTED（无下载事件）仍必须报错，不能吞掉失败
+  mode = 'real-failure';
+  const failed = await call('browser_navigate', { url: 'http://localhost:5173/aborted' });
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /页面导航失败：net::ERR_ABORTED/);
+
+  await call('browser_close', {});
+});

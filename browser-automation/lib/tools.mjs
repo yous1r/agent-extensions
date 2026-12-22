@@ -6,6 +6,7 @@
  * - 取消或超时区分未派发 vs 已派发结果未知，绝不自动重试写操作。
  */
 import { MAX_INLINE_IMAGE_BYTES, saveSessionArtifact } from './artifacts.mjs';
+import { formatDownloadResult, navigateWithDownloadSupport } from './downloads.mjs';
 import {
   TOOL_TOTAL_TEXT_BUDGET_BYTES,
   buildAriaSnapshot,
@@ -343,6 +344,7 @@ export function createBrowserTools({ manager, getHost }) {
       promptSnippet: 'Open or navigate the session browser to a URL (local or remote-loopback only)',
       promptGuidelines: [
         '需要打开网页或切换地址时先用 browser_navigate；新会话首次调用会自动启动浏览器，远程会话仅放行目标机回环地址。',
+        'URL 触发文件下载（如 release 附件）时工具返回下载文件与状态而非报错；不要因下载未渲染页面而重复导航。',
         '导航后要点击/填写元素，先调用 browser_snapshot 获取最新 @eN 引用。',
       ],
       parameters: {
@@ -370,14 +372,27 @@ export function createBrowserTools({ manager, getHost }) {
             );
           }
           const t0 = Date.now();
-          const nav = await session.browser.cdp.send(
-            'Page.navigate',
-            { url },
-            session.pageSessionId,
-            { timeoutMs: params?.timeoutMs ?? 15_000, signal },
-          );
-          if (nav?.errorText) {
-            throw new Error(`页面导航失败：${nav.errorText}`);
+          const navOutcome = await navigateWithDownloadSupport(session, url, {
+            timeoutMs: params?.timeoutMs ?? 15_000,
+            signal,
+          });
+          if (navOutcome.kind === 'download') {
+            const elapsedMs = Date.now() - t0;
+            return safeTextResult(
+              scrub,
+              formatDownloadResult(
+                navOutcome.download,
+                elapsedMs,
+                '说明: 该 URL 返回文件下载而非可渲染页面，当前页面保持不变。',
+              ),
+              {
+                download: true,
+                elapsedMs,
+                downloadState: navOutcome.download.state,
+                receivedBytes: navOutcome.download.receivedBytes,
+                totalBytes: navOutcome.download.totalBytes,
+              },
+            );
           }
           await waitPageSettled(session, params?.waitUntil ?? 'load', params?.timeoutMs ?? 15_000, signal);
           const meta = await fetchPageMeta(session, scrub, signal);
@@ -953,13 +968,29 @@ export function createBrowserTools({ manager, getHost }) {
           if (!/^https?:\/\//i.test(url)) throw new Error('browser_smoke_check 仅支持 http:// 或 https:// URL');
           const session = await manager.ensureSession(hostCtx);
           const t0 = Date.now();
-          const nav = await session.browser.cdp.send(
-            'Page.navigate',
-            { url },
-            session.pageSessionId,
-            { timeoutMs: params?.timeoutMs ?? 15_000, signal },
-          );
-          if (nav?.errorText) throw new Error(`导航失败：${nav.errorText}`);
+          const navOutcome = await navigateWithDownloadSupport(session, url, {
+            timeoutMs: params?.timeoutMs ?? 15_000,
+            signal,
+            errorPrefix: '导航失败',
+          });
+          if (navOutcome.kind === 'download') {
+            const elapsedMs = Date.now() - t0;
+            return safeTextResult(
+              scrub,
+              formatDownloadResult(
+                navOutcome.download,
+                elapsedMs,
+                '说明: 该 URL 返回文件下载而非可渲染页面，已跳过白屏检测与页面快照采集。',
+              ),
+              {
+                download: true,
+                elapsedMs,
+                downloadState: navOutcome.download.state,
+                receivedBytes: navOutcome.download.receivedBytes,
+                totalBytes: navOutcome.download.totalBytes,
+              },
+            );
+          }
           await waitPageSettled(session, params?.waitUntil ?? 'networkidle', params?.timeoutMs ?? 15_000, signal);
           const meta = await fetchPageMeta(session, scrub, signal);
 

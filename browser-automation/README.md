@@ -2,7 +2,7 @@
 
 零第三方运行时依赖的 AI Workbench 网页自动化插件：
 
-- **控制机原生 CDP 驱动**：自动发现本机 Chrome / Edge / Chromium（默认 `--headless=new`），无需 Playwright 或在无头远程机安装浏览器/桌面；
+- **控制机原生 CDP 驱动**：自动发现本机 Chrome / Edge / Chromium（默认 `--headless=new`），无需 Playwright 或在无头远程机安装浏览器/桌面；导航到文件下载链接（如 GitHub Release 附件/压缩包）时通过 `Page.navigate.isDownload` 与 `Page.downloadWillBegin/Progress` 识别为下载成功并返回文件与状态，不误报 `net::ERR_ABORTED` 导航失败或业务网络失败；
 - **远程开发零干扰回环穿透**：远程会话下自动启动仅监听 `127.0.0.1:0` 的临时代理，经独立 TLS `host-core` `tunnel.v1`（`net.tunnel`）透明访问远端 `localhost` HTTP / WebSocket（Vite HMR）/ SSE，双层拦截非回环 SSRF 请求并标记 `blocked-by-loopback-policy`；
 - **12 个原子工具 + 2 个高频复合工具 + 4 个内置 Skill（3 个 SOP + 1 个工具参考）**：所有工具带 `promptSnippet` / `promptGuidelines` 供系统提示词发现；`@eN` 单调递增不复用 ARIA 快照、16 KiB 最终 UTF-8 防爆预算、强制 PII 脱敏（`scrubTextRequired`，fail-closed）、受限会话工件（`0600`、2 MiB/20 MiB/24h）、高风险能力（图片外发 / 任意 JS / 响应正文）独立授权门禁；
 - **轻量实时预览面板（`plugin-browser-preview`）**：支持无头/有头通用预览，基于短期观看租约按需启停 CDP Screencast，先写不可变帧文件再原子更新 `state.json`，抽屉隐藏或暂停立即停采。

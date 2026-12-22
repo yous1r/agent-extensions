@@ -117,6 +117,15 @@ async function startTestWebApp() {
       res.end('x'.repeat(8192));
       return;
     }
+    if (url === '/download') {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="wb-e2e-download.bin"',
+        'content-length': '11',
+      });
+      res.end('download-ok');
+      return;
+    }
     if (url === '/api/submit' && req.method === 'POST') {
       const chunks = [];
       req.on('data', c => chunks.push(c));
@@ -317,6 +326,32 @@ test(
     assert.equal(deniedImg.isError, true);
     const deniedEval = await localTools.get('browser_eval').execute('c12', { mode: 'expression', expression: 'document.title' });
     assert.equal(deniedEval.isError, true);
+
+    // E-download：真实浏览器导航到附件链接会返回 net::ERR_ABORTED + isDownload；必须识别为下载成功而非报错
+    const downloadDir = join(wbRoot, 'browser-downloads');
+    mkdirSync(downloadDir, { recursive: true });
+    await manager.getSession(sidLocal).browser.cdp.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: downloadDir,
+    });
+    const dlRes = await localTools.get('browser_navigate').execute('c-dl', {
+      url: `http://127.0.0.1:${app.port}/download`,
+      waitUntil: 'domcontentloaded',
+      timeoutMs: 10_000,
+    });
+    assert.notEqual(dlRes.isError, true, dlRes.content?.[0]?.text);
+    assert.match(dlRes.content[0].text, /已触发浏览器下载/);
+    assert.ok(dlRes.content[0].text.includes('wb-e2e-download.bin'));
+    assert.equal(dlRes.details.download, true);
+    const dlFile = join(downloadDir, 'wb-e2e-download.bin');
+    for (let i = 0; i < 40 && !existsSync(dlFile); i += 1) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.equal(existsSync(dlFile), true, '下载文件应实际落盘');
+    assert.equal(readFileSync(dlFile, 'utf8'), 'download-ok');
+    const dlNetFailed = await localTools.get('browser_network').execute('c-dl-net', { failedOnly: true });
+    assert.notEqual(dlNetFailed.isError, true);
+    assert.ok(!dlNetFailed.content[0].text.includes('/download'), '下载触发的 ERR_ABORTED 不应计入业务网络失败');
 
     /* ================= E6：无头真实 Screencast 租约驱动与帧一致性 ================= */
     mkdirSync(join(wbRoot, 'plugins-config'), { recursive: true });

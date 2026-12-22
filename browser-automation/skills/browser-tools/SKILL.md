@@ -52,7 +52,7 @@ description: browser-automation 14 个浏览器工具的完整调用参考：参
 ### 原子工具
 
 #### `browser_navigate`
-打开或跳转 URL；首次调用自动启动会话浏览器。远程会话仅放行目标机回环地址。
+打开或跳转 URL；首次调用自动启动会话浏览器。远程会话仅放行目标机回环地址。URL 触发文件下载（如 release 附件/压缩包）时返回下载文件与状态而非 `net::ERR_ABORTED` 导航失败，当前页面保持不变。
 
 - 参数：`url`（必填）、`waitUntil`（`load | domcontentloaded | networkidle`，默认 `load`）、`viewportWidth`（320..3840）、`viewportHeight`（240..2160）、`timeoutMs`（默认 15000）。
 

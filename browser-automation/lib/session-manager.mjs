@@ -340,6 +340,7 @@ function createManagedInstance({
   const consoleLogs = [];
   const networkLogs = [];
   const dialogEvents = [];
+  const downloadEvents = [];
   const pendingRequests = new Map(); // requestId -> entry
   const inflightHttpIds = new Set();
   const activeRefs = new Map();
@@ -579,6 +580,10 @@ function createManagedInstance({
         const resp = params.response || {};
         entry.status = typeof resp.status === 'number' ? resp.status : null;
         const ct = String(resp.headers?.['content-type'] || resp.headers?.['Content-Type'] || '').toLowerCase();
+        const disposition = String(
+          resp.headers?.['content-disposition'] || resp.headers?.['Content-Disposition'] || '',
+        ).toLowerCase();
+        if (disposition.includes('attachment')) entry.downloadAttachment = true;
         if (ct.includes('text/event-stream')) {
           entry.resourceType = 'EventSource';
           inflightHttpIds.delete(params.requestId);
@@ -615,10 +620,66 @@ function createManagedInstance({
         entry.failed = true;
         if (isBlockedExternalUrl(entry.url) || isMatchedByLocalProxyBlocked(entry.url)) {
           entry.errorType = 'blocked-by-loopback-policy';
+        } else if (
+          params.errorText === 'net::ERR_ABORTED' &&
+          entry.resourceType === 'Document' &&
+          entry.downloadAttachment
+        ) {
+          // 附件响应会被浏览器转为下载并中止页面导航；这不是业务网络失败
+          entry.failed = false;
+          entry.errorType = 'download';
+          entry.download = true;
         } else {
           entry.errorType = params.errorText || 'network-error';
         }
         pushRing(networkLogs, entry);
+      }),
+    );
+
+    unsubs.push(
+      browser.cdp.on('Page.downloadWillBegin', (params, sid) => {
+        if (sid !== activePageSessionId) return;
+        const now = Date.now();
+        const url = String(params.url || '');
+        pushRing(
+          downloadEvents,
+          {
+            guid: String(params.guid || ''),
+            url,
+            suggestedFilename: String(params.suggestedFilename || ''),
+            frameId: String(params.frameId || ''),
+            state: 'inProgress',
+            receivedBytes: 0,
+            totalBytes: null,
+            startedAt: now,
+            updatedAt: now,
+          },
+          50,
+        );
+        // 无 Content-Disposition 的二进制响应只能靠下载事件回补归类
+        for (let i = networkLogs.length - 1; i >= 0; i -= 1) {
+          const rec = networkLogs[i];
+          if (!rec) continue;
+          if (rec.resourceType === 'Document' && rec.errorType === 'net::ERR_ABORTED' && rec.url === url) {
+            rec.failed = false;
+            rec.errorType = 'download';
+            rec.download = true;
+            break;
+          }
+        }
+      }),
+    );
+
+    unsubs.push(
+      browser.cdp.on('Page.downloadProgress', (params, sid) => {
+        if (sid !== activePageSessionId) return;
+        const guid = String(params.guid || '');
+        const entry = downloadEvents.find(d => d.guid === guid);
+        if (!entry) return;
+        if (typeof params.receivedBytes === 'number') entry.receivedBytes = params.receivedBytes;
+        if (typeof params.totalBytes === 'number' && params.totalBytes >= 0) entry.totalBytes = params.totalBytes;
+        if (typeof params.state === 'string') entry.state = params.state;
+        entry.updatedAt = Date.now();
       }),
     );
 
@@ -729,6 +790,7 @@ function createManagedInstance({
     consoleLogs,
     networkLogs,
     dialogEvents,
+    downloadEvents,
     inflightHttpIds,
 
     setNextDialogPolicy(policy) {
