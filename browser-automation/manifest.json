@@ -2,7 +2,7 @@
   "id": "browser-automation",
   "kind": "tool",
   "apiVersion": 1,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "name": "轻量网页自动化",
   "permissions": ["proc:spawn", "net", "session"],
   "contributes": {

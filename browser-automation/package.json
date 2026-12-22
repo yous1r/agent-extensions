@@ -1,6 +1,6 @@
 {
   "name": "workbench-plugin-browser-automation",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Workbench plugin: zero-dependency CDP browser automation across local and remote host-core loopback tunnels",
