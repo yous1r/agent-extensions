@@ -1,0 +1,100 @@
+{
+  "id": "repo-wiki",
+  "kind": "service",
+  "apiVersion": 1,
+  "version": "0.1.0",
+  "name": "仓库 Wiki",
+  "description": "将代码仓库自动整理为架构、技术栈与知识文件（Repo Wiki）：静态事实层 + 可选模型叙述层，暂存预览后一键应用写入，并以专用卡片按项目浏览。",
+  "entry": "index.mjs",
+  "permissions": ["fs:read", "fs:write", "git"],
+  "compatibility": {
+    "workbench": ">=0.3.2",
+    "frontendApi": 2
+  },
+  "contributes": {
+    "panels": [
+      {
+        "type": "plugin-repo-wiki",
+        "title": "仓库 Wiki",
+        "module": "panel.js",
+        "defaultSize": { "w": 8, "h": 9 }
+      }
+    ],
+    "skills": ["skills/repo-wiki/SKILL.md"]
+  },
+  "config": {
+    "schema": {
+      "model": {
+        "type": "string",
+        "default": "",
+        "maxLength": 255,
+        "label": "叙述生成模型",
+        "description": "用于生成架构/模块/流程/术语叙述页的模型（provider/model）；留空仅生成静态事实层，不发起任何模型调用。",
+        "optionsFrom": "models",
+        "emptyLabel": "（留空：仅生成静态事实层）"
+      },
+      "thinkingLevel": {
+        "type": "string",
+        "default": "",
+        "maxLength": 64,
+        "label": "模型思考强度",
+        "description": "仅叙述生成启用；留空沿用模型默认，切换模型时联动可用档位。",
+        "optionsFrom": "thinking",
+        "dependsOn": "model",
+        "emptyLabel": "（默认：模型默认）"
+      },
+      "outputDir": {
+        "type": "string",
+        "default": "docs/repo-wiki",
+        "maxLength": 256,
+        "label": "知识文件输出目录",
+        "description": "相对项目根目录的安全路径（拒绝绝对路径、..、.git/node_modules/.wb-data 等保护目录与符号链接逃逸）。"
+      },
+      "maxModelPagesPerRun": {
+        "type": "number",
+        "default": 24,
+        "min": 1,
+        "max": 100,
+        "integer": true,
+        "label": "单轮最多模型叙述页数",
+        "description": "单次生成作业最多发起的模型调用次数；超出的过期叙述页标记 deferred，留待下一次更新。"
+      },
+      "pageTimeoutMs": {
+        "type": "number",
+        "default": 90000,
+        "min": 10000,
+        "max": 300000,
+        "integer": true,
+        "label": "单页模型超时（毫秒）",
+        "description": "单页叙述生成超时上限；超时按失败处理且不自动重试。"
+      },
+      "maxInputBytesPerPage": {
+        "type": "number",
+        "default": 131072,
+        "min": 16384,
+        "max": 524288,
+        "integer": true,
+        "label": "单页输入上下文上限（字节）",
+        "description": "发送给模型的源码/事实上下文字节上限（脱敏后仍受此限）。"
+      },
+      "maxPageBytes": {
+        "type": "number",
+        "default": 131072,
+        "min": 8192,
+        "max": 524288,
+        "integer": true,
+        "label": "单页输出上限（字节）",
+        "description": "单页 Markdown 输出字节上限（UTF-8）；宿主写盘硬上限 512 KiB。"
+      },
+      "scanMaxFiles": {
+        "type": "number",
+        "default": 5000,
+        "min": 100,
+        "max": 20000,
+        "integer": true,
+        "label": "单次扫描最多文件数",
+        "description": "超过后截断并在事实页标注；不继续遍历未纳入文件。"
+      }
+    }
+  }
+}

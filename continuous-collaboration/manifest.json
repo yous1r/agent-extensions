@@ -1,0 +1,37 @@
+{
+  "id": "continuous-collaboration",
+  "name": "圆桌会议",
+  "description": "多轮议事与阶段拍板：220K 上下文 / <90 轮预算内至少 2 次真实交互，纪要（HANDOFF.md）自动流转下一场直至闭环。",
+  "kind": "scene-template",
+  "apiVersion": 1,
+  "version": "0.2.3",
+  "permissions": ["session"],
+  "config": {
+    "schema": {
+      "targetModel": { "type": "string", "default": "", "maxLength": 255, "label": "目标模型（provider/model）", "optionsFrom": "models", "emptyLabel": "（留空：未配置）" },
+      "targetThinkingLevel": { "type": "string", "default": "", "maxLength": 64, "label": "目标模型思考强度", "description": "留空沿用模型默认；切换目标模型自动联动可用档位。", "optionsFrom": "thinking", "dependsOn": "targetModel", "emptyLabel": "（默认：模型默认）" },
+      "authorizedShortModel": { "type": "string", "default": "", "maxLength": 255, "label": "授权短需求备用模型（provider/model）", "description": "必须是另一供应商。填写即授权，留空撤销，绝不自动改发。", "optionsFrom": "models", "emptyLabel": "（留空：撤销授权）" },
+      "authorizedShortThinkingLevel": { "type": "string", "default": "", "maxLength": 64, "label": "备用模型思考强度", "description": "留空沿用模型默认；仅短需求备用通道生效。", "optionsFrom": "thinking", "dependsOn": "authorizedShortModel", "emptyLabel": "（默认：模型默认）" },
+      "decisionAutoConfirm": { "type": "boolean", "default": true, "label": "自动确认待确认项的推荐方案", "description": "圆桌会议内的待确认项存在命中 options 的 recommended 选项时，按推荐选项自动提交；仅由本插件配置控制，不受全局设置限制。" },
+      "decisionAutoConfirmTimeoutSec": { "type": "number", "default": 0, "min": 0, "max": 3600, "integer": true, "label": "自动确认等待超时（秒）", "description": "待确认卡片展示后等待超过该秒数仍未人工处理，才按推荐项自动确认；0 表示立即确认。" },
+      "autoHandoff": { "type": "boolean", "default": true, "label": "满足条件时自动开启下一场圆桌", "description": "仅当本场已完成 ≥2 次主持人真实交互，且已落盘 HANDOFF.md 纪要或触及 86 轮/220K 保护线时，自动带纪要开启下一场直至闭环。" },
+      "maxAutoHandoffs": { "type": "number", "default": 5, "min": 0, "max": 10, "integer": true, "label": "连续自动接棒场次上限", "description": "同一任务链连续自动开启下一场圆桌的最大次数（0 表示仅手工交接）；不含一键/手工交接，总交接次数另受 maxHandoffs 限制。" },
+      "maxHandoffs": { "type": "number", "default": 10, "min": 1, "max": 100, "integer": true, "label": "单链最大交接次数", "description": "同一任务链累计交接（自动接棒、一键交接与手工草稿交接）的最大次数（1~100，默认 10）；达到后拒绝继续交接，防止自动化死循环。" }
+    }
+  },
+  "contributes": {
+    "scenes": [{
+      "id": "ext-continuous-collaboration", "name": "圆桌会议", "cols": 4, "textOnly": true,
+      "description": "主持人拍板 · 220K / <90 轮 · 纪要接棒闭环",
+      "panels": [
+        { "id": "drawer", "type": "app-drawer", "title": "应用", "col": 1, "row": 1, "w": 2, "h": 3 },
+        { "id": "chat", "type": "chat", "title": "圆桌会议", "col": 3, "row": 1, "w": 2, "h": 3 }
+      ]
+    }],
+    "chatOverlays": [
+      { "id": "work", "title": "圆桌议程与交接", "module": "overlay.js", "position": "above-composer" },
+      { "id": "quality", "title": "判卷核对", "module": "quality.js", "position": "above-composer" }
+    ],
+    "agentExtension": "extension.mjs"
+  }
+}

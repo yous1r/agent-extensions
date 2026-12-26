@@ -12,7 +12,13 @@
       "nameEn": "Browser Automation",
       "description": "零依赖原生 CDP 网页自动化插件，支持控制机本机与远程 host-core 回环隧道测试、@eN 压缩快照、内置自动化 Skill 与按需轻量实时预览。",
       "descriptionEn": "Zero-dependency native CDP browser automation across local and remote host-core loopback tunnels with @eN snapshots, built-in SOP skills, and lease-based live preview.",
-      "tags": ["browser", "automation", "cdp", "testing", "skills"],
+      "tags": [
+        "browser",
+        "automation",
+        "cdp",
+        "testing",
+        "skills"
+      ],
       "license": "MIT"
     },
     "context-digest": {
@@ -20,7 +26,39 @@
       "nameEn": "Context Digest",
       "description": "在对话轮次结束后自动压缩历史上下文，折叠旧工具输出并保留原文归档与摘要索引。",
       "descriptionEn": "Automatically compacts conversation history after each turn, folding old tool outputs while preserving raw archives and summary indexes.",
-      "tags": ["compaction", "context", "memory", "service"],
+      "tags": [
+        "compaction",
+        "context",
+        "memory",
+        "service"
+      ],
+      "license": "MIT"
+    },
+    "continuous-collaboration": {
+      "name": "持续协作",
+      "nameEn": "Continuous Collaboration",
+      "description": "独立纯文本开发场景，提供预授权分流、调用与上下文预算、需求归组、交接和本地判卷核对。需支持场景贡献的工作台。",
+      "descriptionEn": "Text-only development scene with model routing, request budgets, task grouping, confirmed handoffs and local grade review. Requires scene contribution support.",
+      "tags": [
+        "scene",
+        "collaboration",
+        "handoff",
+        "budget"
+      ],
+      "license": "MIT"
+    },
+    "repo-wiki": {
+      "name": "仓库 Wiki",
+      "nameEn": "Repo Wiki",
+      "description": "将代码仓库自动整理为架构、技术栈与知识文件（Repo Wiki）：静态事实层 + 可选模型叙述层，暂存预览后一键应用写入，并以专用卡片按项目浏览。",
+      "descriptionEn": "Automatically organizes a repository into architecture, tech-stack and knowledge Markdown files with static facts, optional model narrative, staged preview and apply, and a dedicated project card.",
+      "tags": [
+        "wiki",
+        "documentation",
+        "architecture",
+        "knowledge",
+        "service"
+      ],
       "license": "MIT"
     },
     "session-todos": {
@@ -28,7 +66,12 @@
       "nameEn": "Session Todos",
       "description": "为 Pi 提供 todo_write 工具、会话强绑定待办持久化、防遗忘上下文注入与输入框上方折叠进度卡片。",
       "descriptionEn": "Session-bound TODO checklist for Pi with todo_write tool, per-turn anti-amnesia injection, and collapsible chat overlay.",
-      "tags": ["todo", "session", "overlay", "agent"],
+      "tags": [
+        "todo",
+        "session",
+        "overlay",
+        "agent"
+      ],
       "license": "MIT"
     }
   }

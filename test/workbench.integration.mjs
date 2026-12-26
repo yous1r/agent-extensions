@@ -35,7 +35,13 @@ test('所有仓库插件都能被 Workbench 识别，声明的入口和前端资
       assert.equal(resolveServiceEntry(dir, parsed.entry), join(dir, manifest.entry));
     }
     const { panels = [], chatOverlays = [], agentExtension, skills = [] } = manifest.contributes ?? {};
-    if (agentExtension) extensions.push(join(dir, agentExtension));
+    if (manifest.id === 'continuous-collaboration') {
+      assert.equal(parsed.contributes.scenes[0].id, 'ext-continuous-collaboration');
+      assert.equal(parsed.contributes.agentExtension, 'extension.mjs');
+      assert.ok(!host.agentExtensions().includes(join(dir, agentExtension)));
+    } else if (agentExtension) {
+      extensions.push(join(dir, agentExtension));
+    }
     assert.deepEqual(parsed.contributes?.panels ?? [], panels);
     assert.deepEqual(parsed.contributes?.chatOverlays ?? [], chatOverlays);
     assert.deepEqual(parsed.contributes?.skills ?? [], skills);
@@ -46,8 +52,8 @@ test('所有仓库插件都能被 Workbench 识别，声明的入口和前端资
     }
   }
   assert.deepEqual(host.agentExtensions(), extensions);
-  assert.equal(host.skills().length, 4);
-  assert.equal(host.authorizedSkills().length, 4);
+  assert.equal(host.skills().length, 5);
+  assert.equal(host.authorizedSkills().length, 5);
 });
 
 test('通过联接装入现有插件与三类模板，重载替换服务订阅，卸载后移除所有贡献', async t => {
@@ -143,7 +149,9 @@ test('打包生成的 .tar.gz 解压到独立插件目录后可被真实 Workben
 
   const host = createPluginHost({ dir: pluginsDir });
   const loaded = host.list();
-  assert.deepEqual(loaded.map(p => p.manifest.id), ['browser-automation', 'context-digest', 'session-todos']);
+  assert.deepEqual(loaded.map(p => p.manifest.id), [
+    'browser-automation', 'context-digest', 'continuous-collaboration', 'repo-wiki', 'session-todos',
+  ]);
   assert.ok(loaded.every(p => p.ok));
 
   const listeners = new Set();
@@ -156,20 +164,35 @@ test('打包生成的 .tar.gz 解压到独立插件目录后可被真实 Workben
       sessions: { onTurnComplete(fn) { listeners.add(fn); return () => listeners.delete(fn); } },
     },
     logger,
+    createPluginContext: (plugin, base) => ({
+      ...base,
+      plugin: {
+        pluginId: plugin.manifest.id,
+        getConfig: () => ({}),
+        register() {},
+        dispose() {},
+      },
+    }),
   });
   await loader.start();
   try {
     assert.deepEqual(issues, []);
     assert.equal(listeners.size, 1);
-    const [overlay] = host.chatOverlays();
+    const overlays = host.chatOverlays();
+    assert.deepEqual(overlays.map(item => item.id), ['work', 'quality', 'session-todos-overlay']);
+    for (const item of overlays.slice(0, 2)) {
+      assert.equal(item.pluginId, 'continuous-collaboration');
+      assert.ok(resolvePluginAsset(pluginsDir, item.pluginId, item.module));
+    }
+    const overlay = overlays[2];
     assert.equal(overlay.id, 'session-todos-overlay');
     assert.ok(resolvePluginAsset(pluginsDir, overlay.pluginId, overlay.module));
     assert.equal(host.agentExtensions().length, 2);
-    assert.deepEqual(host.panels().map(p => p.type), ['plugin-browser-preview']);
+    assert.deepEqual(host.panels().map(p => p.type), ['plugin-browser-preview', 'plugin-repo-wiki']);
     assert.ok(resolvePluginAsset(pluginsDir, 'browser-automation', 'panel.js'));
-    // 真实解包后的 4 份 SKILL.md 必须完整存在且非空，并带有 frontmatter
+    // 真实解包后的 5 份 SKILL.md 必须完整存在且非空，并带有 frontmatter
     const packedSkills = host.authorizedSkills();
-    assert.equal(packedSkills.length, 4);
+    assert.equal(packedSkills.length, 5);
     for (const sk of packedSkills) {
       const content = readFileSync(sk.filePath, 'utf8');
       assert.match(content, /^---\r?\nname:\s+\S+/);
