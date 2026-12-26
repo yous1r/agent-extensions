@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import {
   scopeOf, belongs, groupRequests, loadRequests, handoffText, previewLatest, rollbackOne,
   detectHandoffReady, shouldAutoHandoff, autoHandoffText, quickHandoffText, pendingDecisionState,
-  handoffCountOf, maxHandoffsOf, handoffLimitReached,
+  handoffCountOf, maxHandoffsOf, handoffLimitReached, maxRoundsOf,
   chainStopKey, AUTO_HANDOFF_PREFIX, HANDOFF_RESUME_PROMPT,
 } from '../overlay.js';
 import { prepareSceneTurn } from '../extension.mjs';
@@ -143,6 +143,33 @@ test('单链最大交接次数：兼容旧状态回退计数，达到上限后�
   });
   assert.equal(blocked.trigger, false);
   assert.match(blocked.reason, /单链最大交接次数/);
+});
+
+test('可配置轮次上限：悬浮卡读取状态 maxRounds（20..90，默认86），达到配置上限触发保护线交接并使用对应文案', () => {
+  assert.equal(maxRoundsOf({}), 86);
+  assert.equal(maxRoundsOf({ maxRounds: 20 }), 20);
+  assert.equal(maxRoundsOf({ maxRounds: 90 }), 90);
+  assert.equal(maxRoundsOf({ maxRounds: 19 }), 86);
+  assert.equal(maxRoundsOf({ maxRounds: 91 }), 86);
+
+  const state20 = { route: 'target', phase: '收口', calls: 20, maxRounds: 20, userTurns: 2, autoHandoff: true,
+    autoHandoffCount: 0, maxAutoHandoffs: 3 };
+  // 即使 phase 尚未更新为仅本地，calls 达到配置上限也触发保护线交接
+  assert.deepEqual(
+    shouldAutoHandoff({ state: state20, rows: entries, seenBusy: true, alreadySubmitted: false }),
+    { trigger: true, mode: 'protection-line' },
+  );
+  // 未到配置上限且未落盘 HANDOFF.md 不触发
+  assert.equal(
+    shouldAutoHandoff({ state: { ...state20, calls: 19 }, rows: entries, seenBusy: true, alreadySubmitted: false }).trigger,
+    false,
+  );
+  const groups = groupRequests(entries);
+  const fallback20 = autoHandoffText(scope, groups, entries, { items: [] }, 'protection-line', 20);
+  assert.match(fallback20, /20 轮\/220K 保护线/);
+  assert.doesNotMatch(fallback20, /86 轮\/220K 保护线/);
+  const fallbackDefault = autoHandoffText(scope, groups, entries, { items: [] }, 'protection-line');
+  assert.match(fallbackDefault, /86 轮\/220K 保护线/);
 });
 
 test('一键终止自动交接链：同宿主/项目/场景共享终止标记，阻断自动交接且不跨项目误伤', () => {

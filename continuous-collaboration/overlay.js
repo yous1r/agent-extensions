@@ -28,6 +28,15 @@ export function chainStopKey(scope) {
 
 const DEFAULT_MAX_HANDOFFS = 10;
 const MAX_HANDOFFS_LIMIT = 100;
+const DEFAULT_ROUND_LIMIT = 86;
+const MIN_ROUND_LIMIT = 20;
+const MAX_ROUND_LIMIT = 90;
+
+/** 单场轮次上限；缺省或非法值回退默认 86（有效范围 20..90）。 */
+export function maxRoundsOf(state) {
+  const raw = state?.maxRounds;
+  return Number.isSafeInteger(raw) && raw >= MIN_ROUND_LIMIT && raw <= MAX_ROUND_LIMIT ? raw : DEFAULT_ROUND_LIMIT;
+}
 
 /** 单链累计交接次数；旧状态无该字段时按轮次号回退估算（第 N 场已交接 N-1 次）。 */
 export function handoffCountOf(state) {
@@ -135,7 +144,7 @@ export function shouldAutoHandoff({ state, rows, seenBusy, alreadySubmitted, cha
     return { trigger: false, reason: `已达到单链最大交接次数（${maxHandoffsOf(state)} 次），停止自动交接` };
   }
   const readyDoc = detectHandoffReady(rows);
-  const hitLimit = state.phase === '仅本地';
+  const hitLimit = state.phase === '仅本地' || (Number.isSafeInteger(state.calls) && state.calls >= maxRoundsOf(state));
   if (!readyDoc && !hitLimit) return { trigger: false };
   const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (state.calls > 0 ? 1 : 0);
   if (userTurns < 2) {
@@ -202,7 +211,9 @@ export function quickHandoffText(scope, groups, rows, todos, handoffReady = fals
 }
 
 /** 构造自动交接首条消息：优先按 HANDOFF.md 接棒，95% 突发撞线时附纯本地结构化进度兜底。 */
-export function autoHandoffText(scope, groups, rows, todos, mode) {
+export function autoHandoffText(scope, groups, rows, todos, mode, maxRounds = DEFAULT_ROUND_LIMIT) {
+  const roundLimit = Number.isSafeInteger(maxRounds) && maxRounds >= MIN_ROUND_LIMIT && maxRounds <= MAX_ROUND_LIMIT
+    ? maxRounds : DEFAULT_ROUND_LIMIT;
   const todoBlock = formatTodoLines(todos);
   if (mode === 'handoff-doc') {
     const parts = [
@@ -225,7 +236,7 @@ export function autoHandoffText(scope, groups, rows, todos, mode) {
     }
   }
   const parts = [
-    `${AUTO_HANDOFF_PREFIX}上一场圆桌触及 86 轮/220K 保护线，已自动整理本地纪要开启下一场，请承接继续执行并验证（若项目根目录已有 HANDOFF.md 请优先阅读核对）：`,
+    `${AUTO_HANDOFF_PREFIX}上一场圆桌触及 ${roundLimit} 轮/220K 保护线，已自动整理本地纪要开启下一场，请承接继续执行并验证（若项目根目录已有 HANDOFF.md 请优先阅读核对）：`,
     `来源场次：${scope.sessionId}（原检查点保留在原会话）`,
     `议题目标：${goalText}`,
   ];
@@ -321,7 +332,7 @@ export default function Collaboration(props) {
     };
     let timer;
     const cleanup = () => { controller.abort(); clearTimeout(timer); };
-    const info = '圆桌会议 · 仅文本。每场控制在 220K 上下文与 <90 轮内，至少 2 次主持人真实交互；支持一键交接、保护线自动交接与一键终止自动交接链。';
+    const info = '圆桌会议 · 仅文本。每场控制在 220K 上下文与配置的轮次上限（20~90）内，至少 2 次主持人真实交互；支持一键交接、保护线自动交接与一键终止自动交接链。';
     content.replaceChildren(hint(info));
     if (!scope) {
       setSummary('圆桌会议 · 首次短需求需授权备用模型');
@@ -514,10 +525,11 @@ export default function Collaboration(props) {
         }
         if (!current()) return false;
         const groups = groupRequests(rows, overrides);
-        const text = autoHandoffText(scope, groups, rows, todos, decision.mode);
+        const limit = maxRoundsOf(state);
+        const text = autoHandoffText(scope, groups, rows, todos, decision.mode, limit);
         setSummary(decision.mode === 'handoff-doc'
           ? '圆桌会议 · 检测到 HANDOFF.md 纪要，正在自动开启下一场…'
-          : '圆桌会议 · 触及 86 轮/220K 保护线，正在自动整理纪要开启下一场…');
+          : `圆桌会议 · 触及 ${limit} 轮/220K 保护线，正在自动整理纪要开启下一场…`);
         const status = await props.continueFrom(scope, text);
         if (status === 'rejected') {
           sessionStorage.removeItem(autoKey);
@@ -545,7 +557,7 @@ export default function Collaboration(props) {
         const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (state.calls > 0 ? 1 : 0);
         const roundNo = Number.isSafeInteger(state.roundNumber) && state.roundNumber > 0 ? state.roundNumber : 1;
         const roundTag = state.route === 'target' ? `第 ${roundNo} 场 · ` : '';
-        setSummary(`${roundTag}${state.phase} · ${state.model} · 交互 ${userTurns} 轮 · 交接 ${handoffCountOf(state)}/${maxHandoffsOf(state)} · 调用 ${state.calls}/86 · 助手 ${state.assistants} · ${source} ${state.used}/${state.window}${chainStopped() ? ' · 自动已终止' : ''}`);
+        setSummary(`${roundTag}${state.phase} · ${state.model} · 交互 ${userTurns} 轮 · 交接 ${handoffCountOf(state)}/${maxHandoffsOf(state)} · 调用 ${state.calls}/${maxRoundsOf(state)} · 助手 ${state.assistants} · ${source} ${state.used}/${state.window}${chainStopped() ? ' · 自动已终止' : ''}`);
         if (state.sourceSessionId && view.open) {
           origin.textContent = `接棒自 ${state.sourceSessionId}（第 ${roundNo} 场），原检查点未迁移`;
         }

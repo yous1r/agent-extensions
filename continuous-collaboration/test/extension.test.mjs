@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
-  prepareSceneTurn, phaseOf, calibrateEstimatedTokens,
+  prepareSceneTurn, phaseOf, calibrateEstimatedTokens, maxRoundsOf, roundThresholdsOf,
   AUTO_HANDOFF_PREFIX, HANDOFF_RESUME_PROMPT, TARGET_WINDOW, TARGET_MAX_CALLS,
+  MIN_ROUND_LIMIT, MAX_ROUND_LIMIT,
 } from '../extension.mjs';
 
 const config = { targetModel: 'primary/model', authorizedShortModel: 'backup/model' };
@@ -112,6 +114,86 @@ test('圆桌预算：220K 上下文与 <90 轮（86 轮硬停），第 1 轮渐�
   const smallNext = small.beforeRequest({ estimatedTokens: 9500, contextWindow: 10000 });
   assert.equal(smallNext.stop, undefined, '备用模型不套用目标模型 220K/86 轮保护线');
   assert.equal(smallNext.state.phase, '备用模型（不适用目标模型上限）');
+});
+
+test('圆桌轮次上限可配 20~90：阈值按比例缩放、非法值回落默认 86、达到配置上限后硬停并自动交接', () => {
+  assert.equal(TARGET_MAX_CALLS, 86);
+  assert.equal(MIN_ROUND_LIMIT, 20);
+  assert.equal(MAX_ROUND_LIMIT, 90);
+  assert.equal(maxRoundsOf({}), 86);
+  assert.equal(maxRoundsOf({ maxRounds: 20 }), 20);
+  assert.equal(maxRoundsOf({ maxRounds: 90 }), 90);
+  for (const bad of [19, 91, 45.5, '45', -1, null]) {
+    assert.equal(maxRoundsOf({ maxRounds: bad }), 86, `非法 maxRounds=${String(bad)} 应回落 86`);
+  }
+  assert.deepEqual(roundThresholdsOf(86), [[60, 70], [72, 80], [80, 90], [86, 95]]);
+  assert.deepEqual(roundThresholdsOf(20), [[14, 70], [17, 80], [19, 90], [20, 95]]);
+  assert.deepEqual(roundThresholdsOf(90), [[63, 70], [75, 80], [84, 90], [90, 95]]);
+
+  // 20 轮：调用阈值 14/17/19/20，上下文百分比阈值仍为 70/80/90/95
+  for (const [calls, used, phase] of [
+    [13, 0, '正常'], [14, 0, '预警'], [0, 154000, '预警'],
+    [17, 0, '收口'], [16, 175999, '预警'], [0, 176000, '收口'], [19, 0, '最终交接'], [0, 198000, '最终交接'],
+    [19, 208999, '最终交接'], [20, 0, '仅本地'], [0, 209000, '仅本地'],
+  ]) {
+    assert.equal(phaseOf({ calls, used, window: TARGET_WINDOW, maxRounds: 20 }), phase);
+  }
+
+  const plan = start('整体重构', undefined, { maxRounds: 20 });
+  assert.match(plan.systemPrompt, /17~19 轮自动交接规范/);
+  assert.match(plan.systemPrompt, /20 轮硬上限/);
+  assert.match(plan.hint(), /已预记 0\/20 次/);
+  let wrapped = false;
+  for (let i = 1; i <= 20; i++) {
+    const r = plan.beforeRequest(next);
+    assert.equal(r.stop, undefined);
+    assert.equal(r.state.calls, i);
+    assert.equal(r.state.maxRounds, 20);
+    if (!wrapped && i >= 5) {
+      assert.match(plan.hint(), /请立刻阶段收口.*第 2 轮/);
+      wrapped = true;
+    }
+    plan.afterAssistant({ inputTokens: 1000, outputTokens: 20 });
+  }
+  assert.equal(wrapped, true);
+  const blocked = plan.beforeRequest(next);
+  assert.match(blocked.stop, /20 轮\/220K 保护线/);
+  assert.equal(blocked.state.calls, 20);
+  assert.equal(blocked.state.phase, '仅本地');
+  assert.equal(blocked.state.maxRounds, 20);
+
+  // 90 轮上限同样生效，达到 90 前允许、之后硬停
+  const plan90 = start('整体重构', undefined, { maxRounds: 90 });
+  for (let i = 1; i <= 90; i++) {
+    const r = plan90.beforeRequest(next);
+    assert.equal(r.stop, undefined);
+    plan90.afterAssistant({ inputTokens: 1000, outputTokens: 20 });
+  }
+  const blocked90 = plan90.beforeRequest(next);
+  assert.match(blocked90.stop, /90 轮\/220K 保护线/);
+  assert.equal(blocked90.state.calls, 90);
+  assert.equal(blocked90.state.phase, '仅本地');
+
+  // 非法配置回落默认 86
+  const invalid = start('整体重构', undefined, { maxRounds: 19 });
+  assert.match(invalid.systemPrompt, /86 轮硬上限/);
+  assert.equal(invalid.beforeRequest(next).state.maxRounds, 86);
+
+  // 旧会话缺少 maxRounds 时按 86 校验通过；配置变更到有效范围后下一轮按新上限更新状态
+  const legacy = start('整体重构');
+  const legacyState = legacy.beforeRequest(next).state;
+  delete legacyState.maxRounds;
+  const migrated = start('继续实现', legacyState, { maxRounds: 20 });
+  assert.equal(migrated.deny, undefined);
+  assert.equal(migrated.beforeRequest(next).state.maxRounds, 20);
+
+  // 插件 manifest 声明 maxRounds（20..90 整数，默认 86）
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.config.schema.maxRounds.type, 'number');
+  assert.equal(manifest.config.schema.maxRounds.default, 86);
+  assert.equal(manifest.config.schema.maxRounds.min, 20);
+  assert.equal(manifest.config.schema.maxRounds.max, 90);
+  assert.equal(manifest.config.schema.maxRounds.integer, true);
 });
 
 test('圆桌多场自动接棒：强制校验 userTurns >= 2、递增场次 roundNumber 与连续上限，手工交接重置计数', () => {
