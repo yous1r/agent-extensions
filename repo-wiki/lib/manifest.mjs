@@ -64,8 +64,9 @@ export function normalizeSources(rawSources) {
     seen.add(entry.path);
     out.push(entry);
   }
-  out.sort((a, b) => compareStrings(a.path, b.path));
+  out.sort((a, b) => Number(b.skipped === 'dir') - Number(a.skipped === 'dir') || compareStrings(a.path, b.path));
   if (out.length > MAX_SOURCES_PER_PAGE) out.length = MAX_SOURCES_PER_PAGE;
+  out.sort((a, b) => compareStrings(a.path, b.path));
   return out;
 }
 
@@ -194,12 +195,17 @@ export function normalizeManifest(raw) {
     pages.push(page);
   }
   pages.sort((a, b) => compareStrings(a.id, b.id));
+  const pendingPages = [...new Set((Array.isArray(raw.pendingPages) ? raw.pendingPages : [])
+    .filter((id) => typeof id === 'string' && PAGE_ID_RE.test(id)))].sort(compareStrings).slice(0, 200);
   return {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     generator,
     lastAppliedAt,
     lastModel,
     pages,
+    ...(pendingPages.length ? { pendingPages } : {}),
+    ...(typeof raw.appliedPreview === 'string' && raw.appliedPreview.length <= 200 ? { appliedPreview: raw.appliedPreview } : {}),
+    ...(raw.incompleteApply === true ? { incompleteApply: true } : {}),
   };
 }
 
@@ -257,7 +263,8 @@ export function parseManifest(input) {
 
 export function serializeManifest(input) {
   const manifest = normalizeManifest(input);
-  const text = `${JSON.stringify(manifest, null, 2)}\n`;
+  const pretty = `${JSON.stringify(manifest, null, 2)}\n`;
+  const text = utf8Bytes(pretty) <= MANIFEST_MAX_BYTES ? pretty : JSON.stringify(manifest);
   if (utf8Bytes(text) > MANIFEST_MAX_BYTES) {
     throw manifestError(`manifest 超过 ${MANIFEST_MAX_BYTES} 字节上限`, 'MANIFEST_TOO_LARGE');
   }

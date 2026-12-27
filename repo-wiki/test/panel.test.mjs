@@ -211,6 +211,7 @@ function mountPanelHarness({ pendingQueries = new Map(), apiOverrides = {} } = {
       }
       if (path === '/api/plugins/repo-wiki/projects/query') {
         const body = JSON.parse(init.body || '{}');
+        if (body.method === 'source') return { ok: true, result: await apiOverrides.source?.(body.params) };
         const pendingKey = pendingQueries.get(body.projectPath);
         if (pendingKey !== undefined) {
           return new Promise((resolve) => {
@@ -550,7 +551,7 @@ test('安全 Markdown 渲染器：不创建 HTML 元素、链接协议白名单�
   sourceNodes[0].props.onClick({ preventDefault() {} });
   assert.ok(sourceRefs.includes('src/index.ts'));
   sourceNodes[1].props.onKeyDown({ key: 'Enter', preventDefault() {} });
-  assert.ok(sourceRefs.includes('src/utils/math.ts'));
+  assert.ok(sourceRefs.includes('src/utils/math.ts:12-20'));
   // link 分类纯函数
   assert.equal(harness.hook.classifyLink('https://a.test/x').kind, 'external');
   assert.equal(harness.hook.classifyLink('overview.md').kind, 'internal');
@@ -946,11 +947,12 @@ test('控制器：放弃预览确认、取消作业与提交失败只核对不�
 test('控制器：源码片段展开/复制与错误展示、搜索结果过滤、当前/预览视图切换', async () => {
   const harness = mountPanelHarness({
     apiOverrides: {
-      async fileContent(abs) {
-        if (abs.includes('src/index.ts')) {
-          return { path: abs, binary: false, truncated: false, text: "export const v = 1;\n" };
+      async source(params) {
+        if (params.path === 'src/index.ts') {
+          assert.deepEqual(params, { path: 'src/index.ts', startLine: 3, endLine: 5 });
+          return { path: params.path, truncated: false, text: '3  export const v = 1;\n' };
         }
-        if (abs.includes('bad.ts')) throw new Error('HTTP 404 /api/file');
+        if (params.path === 'bad.ts') throw new Error('HTTP 404 source');
         return undefined;
       },
     },
@@ -1052,10 +1054,12 @@ test('RepoWiki 渲染：<cite> 引用块、file:// 源码链接协议与源码�
     '',
     '1. [引言](#引言)',
     '',
+    '## 引言',
+    '',
     '**章节来源**',
     '- [src/index.ts:1-12](file://src/index.ts#L1-L12)',
   ].join('\n');
-  const tree = render(markdown, { h, onSourceRef: (p) => sourceRefs.push(p) });
+  const tree = render(markdown, { h, onSourceRef: (p, range) => sourceRefs.push([p, range?.startLine, range?.endLine]) });
   const cites = [];
   const sourceLinks = [];
   (function walk(node) {
@@ -1070,7 +1074,14 @@ test('RepoWiki 渲染：<cite> 引用块、file:// 源码链接协议与源码�
   assert.ok(sourceLinks.length >= 3);
   sourceLinks[0].props.onClick({ preventDefault() {} });
   sourceLinks[2].props.onClick({ preventDefault() {} });
-  assert.deepEqual(sourceRefs, ['src/index.ts', 'src/index.ts']);
+  assert.deepEqual(sourceRefs, [['src/index.ts', undefined, undefined], ['src/index.ts', 1, 12]]);
+  assert.equal(traverse(tree, (node) => node.props?.['data-wiki-anchor'] === '引言').length, 1);
+  const [toc] = traverse(tree, (node) => node.props?.href === '#%E5%BC%95%E8%A8%80');
+  let scrolled = false;
+  toc.props.onClick({ currentTarget: { closest: () => ({ querySelectorAll: () => [
+    { getAttribute: () => '引言', scrollIntoView: () => { scrolled = true; } },
+  ] }) } });
+  assert.equal(scrolled, true);
   const linksText = JSON.stringify(cites[0]);
   assert.ok(linksText.includes('中文 路径.md'));
 

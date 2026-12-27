@@ -288,7 +288,7 @@ function buildRepoWikiSpecs(opts) {
     const specs = catalogInfo.topics.map((t) => {
       const expanded = expandTopicSources(t, snapshot);
       const refs = [
-        ...buildSourceRefs(snapshot, expanded.filePaths),
+        ...fullSourceRefs(snapshot, expanded.filePaths),
         ...expanded.dirs.map((dir) => directorySourceRef(dir, snapshot)),
       ];
       const sources = normalizeSources(refs);
@@ -301,13 +301,14 @@ function buildRepoWikiSpecs(opts) {
         kind: 'narrative',
         generatedBy: 'model',
         repoWiki: true,
+        canAdopt: catalogInfo.dir === config.outputDir && catalogInfo.exported === true && oldManifest === null,
         description: t.description,
         parentId: t.parentId,
         depth: t.depth,
         order: t.order,
         sourcePaths,
         sources,
-        sourceSetDigest: computeSourceSetDigest(sources),
+        sourceSetDigest: computeSourceSetDigest(refs),
         factsDigest,
         model: null,
         templateVersion: NARRATIVE_TEMPLATE_VERSION,
@@ -329,6 +330,8 @@ function buildRepoWikiSpecs(opts) {
   const narrativeSpecs = modelEnabled ? buildNarrativeSpecs({ snapshot, facts, factsDigest, config }) : [];
   const byNarr = new Map(narrativeSpecs.map((s) => [s.id, s]));
   const nodes = deriveTopicSpecs({ factPages: rendered, narrativeSpecs, snapshot });
+  const oldById = new Map((oldManifest?.pages ?? []).map((p) => [p.id, p]));
+  const retainedParents = new Set((oldManifest?.pages ?? []).filter((p) => p.kind === 'narrative').map((p) => p.parentId));
   const specs = [];
   for (const node of nodes) {
     if (node.kind === 'fact' && node.synthetic === 'testing') {
@@ -358,7 +361,7 @@ function buildRepoWikiSpecs(opts) {
       const sourcePaths = sources.map((s) => s.path);
       specs.push({
         id: node.id,
-        file: node.file,
+        file: !modelEnabled && retainedParents.has(node.id) ? oldById.get(node.id)?.file ?? node.file : node.file,
         title: node.title,
         kind: 'fact',
         generatedBy: 'static',
@@ -391,7 +394,7 @@ function buildRepoWikiSpecs(opts) {
   if (!modelEnabled && oldManifest) {
     for (const old of oldManifest.pages) {
       if (old.kind !== 'narrative') continue;
-      if (specs.some((s) => s.id === old.id && s.file === old.file)) continue;
+      if (specs.some((s) => s.id === old.id || s.file === old.file)) continue;
       specs.push({
         id: old.id,
         file: old.file,
@@ -450,6 +453,7 @@ export function collectCandidateFiles(opts) {
 function decideRepoWikiPage(spec, ctx) {
   const { old, existing, mode, overwriteUserModified, modelEnabled, origin, config, oldManifest, budget, promptVersion } = ctx;
   const structuralRoot = ctx.structuralChange === true && (spec.parentId ?? null) === null;
+  const pending = oldManifest?.pendingPages?.includes(spec.id) === true;
   const expectedOldHash = existing.exists ? (existing.sha256 ?? null) : null;
   const modifiedFromOld = existing.exists && old !== null && existing.sha256 !== old.contentHash;
   const base = {
@@ -472,7 +476,7 @@ function decideRepoWikiPage(spec, ctx) {
   }
 
   if (origin === 'imported') {
-    if (existing.exists && old === null) {
+    if (existing.exists && old === null && spec.canAdopt && existing.sha256 !== null) {
       return {
         ...base,
         action: 'unchanged',
@@ -485,7 +489,10 @@ function decideRepoWikiPage(spec, ctx) {
         present: true,
       };
     }
-    if (existing.exists) {
+    if (existing.exists && old === null && (!overwriteUserModified || existing.sha256 === null)) {
+      return { ...base, action: 'skip-user-modified', conflictExisting: true, present: false };
+    }
+    if (existing.exists && old !== null) {
       const oldIsImported = old.generatedBy === 'imported';
       const sameHierarchy = (old.parentId ?? null) === (spec.parentId ?? null) &&
         (old.depth ?? 0) === (spec.depth ?? 0);
@@ -497,11 +504,11 @@ function decideRepoWikiPage(spec, ctx) {
           oldManifest?.generator?.promptVersion === promptVersion &&
           old.title === spec.title &&
           old.sourceSetDigest === spec.sourceSetDigest && sameHierarchy) && !structuralRoot;
-      if (mode !== 'full' && depsSame) {
+      if (mode !== 'full' && depsSame && !pending && !modifiedFromOld) {
         return { ...base, action: 'unchanged', generatedBy: old.generatedBy, visible: true, present: true };
       }
       if (!modelEnabled) {
-        return { ...base, action: 'model-disabled', generatedBy: old.generatedBy, visible: true, present: true };
+        return { ...base, action: 'model-disabled', pending: true, generatedBy: old.generatedBy, visible: true, present: true };
       }
       if (budget.left > 0) {
         budget.left -= 1;
@@ -527,16 +534,16 @@ function decideRepoWikiPage(spec, ctx) {
         }
         return { ...base, action: 'deferred', generatedBy: old.generatedBy, visible: true, present: false };
       }
-      return { ...base, action: 'model-disabled', generatedBy: old.generatedBy, visible: true, present: false };
+      return { ...base, action: 'model-disabled', pending: true, generatedBy: old.generatedBy, visible: true, present: false };
     }
     if (modelEnabled) {
       if (budget.left > 0) {
         budget.left -= 1;
-        return { ...base, action: 'create', generatedBy: 'model', model: config.model, needsGeneration: true, modelCallsPlanned: 1, visible: true, present: true };
+        return { ...base, action: 'create', generatedBy: 'model', model: config.model, needsGeneration: true, modelCallsPlanned: 1, visible: true, present: true, overwrite: existing.exists, conflictExisting: existing.exists };
       }
       return { ...base, action: 'deferred', generatedBy: 'model', visible: false, present: false };
     }
-    return { ...base, action: 'model-disabled', generatedBy: 'model', visible: false, present: false };
+    return { ...base, action: 'model-disabled', pending: true, generatedBy: 'model', visible: false, present: false };
   }
 
   // 派生布局：未受管的同名既有文件不覆盖
@@ -554,7 +561,7 @@ function decideRepoWikiPage(spec, ctx) {
     old.sourceSetDigest === spec.sourceSetDigest &&
     oldManifest?.generator?.promptVersion === promptVersion &&
     !structuralRoot;
-  if (mode !== 'full' && depsSame) {
+  if (mode !== 'full' && depsSame && !pending) {
     return { ...base, action: 'unchanged', generatedBy: 'model', visible: true, present: true };
   }
   if (budget.left > 0) {
@@ -593,7 +600,7 @@ function decideMetadataPage(input) {
   const expectedOldHash = existing.exists ? (existing.sha256 ?? null) : null;
   if (existing.exists && old === null) {
     const newHash = hashContent(markdown);
-    if (existing.sha256 === newHash) {
+    if (existing.sha256 === newHash && catalogInfo?.exported && catalogInfo.dir === input.outputDir) {
       return {
         ...metaSpec,
         action: 'unchanged',
@@ -610,7 +617,7 @@ function decideMetadataPage(input) {
         filePresentBefore: true,
       };
     }
-    if (catalogInfo && catalogInfo.raw !== null && (catalogInfo.source === 'imported' || catalogInfo.source === 'derived')) {
+    if (catalogInfo?.exported === true && catalogInfo.dir === input.outputDir && existing.sha256 === hashContent(catalogInfo.text)) {
       return {
         ...metaSpec,
         action: 'create',
@@ -659,7 +666,7 @@ function buildMetadataPage(opts) {
     nowIso,
     projectName,
   });
-  return decideMetadataPage({ markdown, factsDigest, existing, old, mode, overwriteUserModified, origin, catalogInfo });
+  return decideMetadataPage({ markdown, factsDigest, existing, old, mode, overwriteUserModified, origin, catalogInfo, outputDir: opts.outputDir });
 }
 
 /** 模型生成完成后（可能有失败页）重新渲染并判定 RepoWiki 元数据页。 */
@@ -687,6 +694,7 @@ export function recomputeRepoWikiMetadataPage(plan, opts = {}) {
     overwriteUserModified: rw.overwriteUserModified,
     origin: rw.origin,
     catalogInfo: rw.catalogInfo,
+    outputDir: plan.outputDir,
   });
   plan.pages[idx] = rebuilt;
   return rebuilt;
@@ -700,6 +708,7 @@ function buildRepoWikiPlan(opts) {
   const manifestResult = opts.manifestResult ?? { status: 'missing', manifest: null };
   const oldManifest = manifestResult.status === 'ok' ? manifestResult.manifest : null;
   const manifestValid = oldManifest !== null;
+  const scanComplete = !snapshot.truncated && !snapshot.treeTruncated && !snapshot.skipped?.some((f) => f.reason === 'read-error');
   const outputs = opts.existingOutputs instanceof Map
     ? opts.existingOutputs
     : new Map(Object.entries(opts.existingOutputs ?? {}));
@@ -717,7 +726,10 @@ function buildRepoWikiPlan(opts) {
   const origin = specsInfo.origin;
   const budget = { left: config.maxModelPagesPerRun };
   const topicPages = [];
+  // An incomplete scan cannot safely add, remove or move topics from an existing layout.
+  const preserveLayout = manifestValid && !scanComplete;
   for (const spec of specsInfo.specs) {
+    if (preserveLayout) continue;
     const existing = existingOf(spec.file);
     const old = oldFor(spec.id, spec.file);
     let decided;
@@ -754,6 +766,13 @@ function buildRepoWikiPlan(opts) {
 
   const metaExisting = existingOf(REPOWIKI_META_FILE);
   const metaOld = oldFor(METADATA_ID, REPOWIKI_META_FILE);
+  if (preserveLayout) {
+    return {
+      pages: [], deletions: [], summary: summarizePlan([], 0), outputDir: config.outputDir,
+      mode, modelEnabled, oldManifest, manifestValid, manifestStatus: manifestResult.status,
+      preserveUnplanned: true, repoWiki: { origin },
+    };
+  }
   const metadataPage = buildMetadataPage({
     projectName: projectName ?? facts.projectName,
     topicPages,
@@ -764,6 +783,7 @@ function buildRepoWikiPlan(opts) {
     nowIso,
     origin,
     catalogInfo: catalogInfo ?? null,
+    outputDir: config.outputDir,
     factsDigest,
   });
   const pages = [...topicPages, metadataPage];
@@ -778,7 +798,10 @@ function buildRepoWikiPlan(opts) {
         // 同一路径被新的主题 id 接管时不做删除，旧条目由 manifest 草稿替换
         continue;
       }
-      deletions.push({ id: old.id, file: old.file, entry: old });
+      const replacement = pages.find((p) => p.id === old.id);
+      if (scanComplete && (!replacement || ['create', 'update'].includes(replacement.action))) {
+        deletions.push({ id: old.id, file: old.file, entry: old });
+      }
     }
   }
 
@@ -793,6 +816,7 @@ function buildRepoWikiPlan(opts) {
     oldManifest,
     manifestValid,
     manifestStatus: manifestResult.status,
+    preserveUnplanned: !scanComplete,
     repoWiki: {
       origin,
       catalogInfo: catalogInfo ?? null,
@@ -1115,7 +1139,7 @@ export function buildManifestDraft(plan, opts = {}) {
   const promptVersion = Number.isInteger(opts.promptVersion) ? opts.promptVersion : PROMPT_VERSION;
   const entries = [];
   const layoutFields = (page, oldSameFile) => ({
-    ...(typeof page.parentId === 'string' && page.parentId !== '' ? { parentId: page.parentId } : (oldSameFile?.parentId ? { parentId: oldSameFile.parentId } : {})),
+    ...(typeof page.parentId === 'string' && page.parentId !== '' ? { parentId: page.parentId } : (page.parentId === undefined && oldSameFile?.parentId ? { parentId: oldSameFile.parentId } : {})),
     ...(Number.isInteger(page.depth) && page.depth >= 0 && page.depth <= 6 ? { depth: page.depth } : (Number.isInteger(oldSameFile?.depth) ? { depth: oldSameFile.depth } : {})),
     ...(Number.isInteger(page.order) && page.order >= 0 && page.order < 200 ? { order: page.order } : (Number.isInteger(oldSameFile?.order) ? { order: oldSameFile.order } : {})),
   });
@@ -1177,9 +1201,14 @@ export function buildManifestDraft(plan, opts = {}) {
           ...layoutFields(page, oldSameFile),
         }));
       }
-    } else if (oldSameFile !== null) {
+    } else if (old !== undefined) {
       // skip-user-modified / deferred / model-disabled / failed / 缺 markdown：保留旧条目
-      entries.push(createPageEntry(oldSameFile));
+      entries.push(createPageEntry(old));
+    }
+  }
+  if (plan.preserveUnplanned) {
+    for (const old of oldManifest?.pages ?? []) {
+      if (!entries.some((p) => p.id === old.id || p.file === old.file)) entries.push(old);
     }
   }
   entries.sort((a, b) => compareStrings(a.id, b.id));
@@ -1193,7 +1222,14 @@ export function buildManifestDraft(plan, opts = {}) {
     },
     lastAppliedAt: oldManifest?.lastAppliedAt ?? null,
     lastModel: oldManifest?.lastModel ?? null,
+    appliedPreview: oldManifest?.appliedPreview,
+    incompleteApply: oldManifest?.incompleteApply,
     pages: entries,
+    pendingPages: [
+      ...(plan.preserveUnplanned ? (oldManifest?.pendingPages ?? []).filter((id) => !plan.pages.some((p) => p.id === id)) : []),
+      ...plan.pages.filter((page) => page.action === 'deferred' || page.action === 'failed' ||
+        (page.action === 'model-disabled' && (page.pending === true || oldManifest?.pendingPages?.includes(page.id)))).map((page) => page.id),
+    ],
   });
 }
 

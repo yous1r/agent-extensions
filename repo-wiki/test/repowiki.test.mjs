@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createFakeProject } from './helpers.mjs';
 import {
@@ -386,7 +389,12 @@ test('RepoWiki 导入基线：接管已有 .qoder 产出、增量检测、目录
   const genOff = await generatePreview({ fake, config, services: makeServices().services, jobId: 'job_reg_off' });
   assert.equal(genOff.result.summary.modelDisabled, 2);
   assert.equal(genOff.result.summary.unchanged, 2);
-  assert.deepEqual(Object.keys(genOff.staged), []);
+  assert.deepEqual(Object.keys(genOff.staged).sort(), ['_preview.json', 'manifest.json']);
+  await applyPreview({ fake, config, staged: genOff.staged, previewJobId: 'job_reg_off' });
+  const pending = await queryStatus({ fake, config });
+  assert.deepEqual(pending.pendingPages, ['topic:cat-child', 'topic:cat-root']);
+  assert.equal(pending.sourceChanges, 0);
+  assert.equal(pending.freshness, 'stale');
 
   // 配置模型：仅受影响主题调用模型并生成 RepoWiki 格式页面，元数据刷新已更新主题的时间戳
   const ms = makeServices({ complete: (req) => repoWikiModelResponse(req) });
@@ -486,6 +494,16 @@ test('RepoWiki 导入页：预算 deferred、模型留空保留旧页、结构�
   const deferredIds = genBudget.result.pages.filter((p) => p.action === 'deferred').map((p) => p.id);
   assert.equal(deferredIds.length, 1);
   assert.ok(manifest.pages.some((p) => p.id === deferredIds[0] && p.generatedBy === 'imported' || (p.id === deferredIds[0] && p.generatedBy === 'model')));
+  assert.deepEqual(manifest.pendingPages, deferredIds);
+  const nextBudget = await generatePreview({ fake, config: budgetConfig, services: ms.services, jobId: 'job_budget_next' });
+  assert.equal(nextBudget.result.modelCallsActual, 1);
+  assert.equal(nextBudget.result.pages.find((p) => p.id === deferredIds[0]).action, 'update');
+  await applyPreview({ fake, config: budgetConfig, staged: nextBudget.staged, previewJobId: 'job_budget_next' });
+  assert.equal((await queryStatus({ fake, config: budgetConfig })).freshness, 'fresh');
+
+  fake.setFile('src/index.ts', 'export const app = 42;\n');
+  const anotherBudget = await generatePreview({ fake, config: budgetConfig, services: ms.services, jobId: 'job_budget_again' });
+  await applyPreview({ fake, config: budgetConfig, staged: anotherBudget.staged, previewJobId: 'job_budget_again' });
 
   // 模型留空：保留既有模型叙述页，标 model-disabled 不删除
   const confModel = rwConfig({ model: 'provider/model', maxModelPagesPerRun: 24 });
@@ -501,4 +519,101 @@ test('RepoWiki 导入页：预算 deferred、模型留空保留旧页、结构�
   if (draftManifest.pages) {
     assert.deepEqual(draftManifest.pages.filter((p) => p.kind === 'narrative').map((p) => p.id).sort(), prevIds);
   }
+});
+
+test('真实 Qoder 导出：接管完整主题树时不重写原始文件', async (t) => {
+  const root = fileURLToPath(new URL('../../.qoder/repowiki/zh/', import.meta.url));
+  let metaText;
+  try {
+    metaText = readFileSync(join(root, REPOWIKI_META_FILE), 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    t.skip('本地没有 Qoder 导出样本');
+    return;
+  }
+  const files = { [RW_DIR + '/' + REPOWIKI_META_FILE]: metaText };
+  function readPages(dir = 'content') {
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      const file = dir + '/' + entry.name;
+      if (entry.isDirectory()) readPages(file);
+      else if (entry.name.endsWith('.md')) files[RW_DIR + '/' + file] = readFileSync(join(root, file), 'utf8');
+    }
+  }
+  readPages();
+  const raw = JSON.parse(metaText);
+  const fake = createFakeProject({ ...flowFiles(), ...files });
+  const config = rwConfig();
+  const status = await queryStatus({ fake, config });
+  assert.equal(status.imported, true);
+  assert.equal(status.pages.length, raw.wiki_catalogs.length);
+  assert.equal(status.pages.filter((p) => p.parentId == null).length, raw.wiki_catalogs.filter((c) => !c.parent_id).length);
+  assert.equal(status.pages.filter((p) => p.parentId != null).length, raw.knowledge_relations.filter((r) => r.relationship_type === 'PARENT_CHILD').length);
+  const gen = await generatePreview({ fake, config, services: makeServices().services });
+  assert.deepEqual(Object.keys(gen.staged).sort(), ['_preview.json', 'manifest.json']);
+  const applied = await applyPreview({ fake, config, staged: gen.staged });
+  assert.equal(applied.result.adopted.length, status.pages.length + 1);
+  assert.equal(applied.result.conflicts.length, 0);
+  assert.deepEqual(fake.writes.map((w) => w.rel), [RW_DIR + '/manifest.json']);
+  for (const [file, text] of Object.entries(files)) assert.equal(fake.files.get(file).text, text, file);
+  assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+});
+
+test('预览应用保留生成时的 Git 内容基线，之后同大小同时间的改动仍会被发现', async () => {
+  const { files } = importedFixture();
+  const fake = createFakeProject(files, { gitChangedPaths: ['src/index.ts'] });
+  const config = rwConfig({ model: 'provider/model' });
+  const ms = makeServices({ complete: repoWikiModelResponse });
+  const initial = await generatePreview({ fake, config, services: ms.services });
+  await applyPreview({ fake, config, staged: initial.staged });
+  assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+  const oldSource = files['src/index.ts'];
+  fake.setFile('src/index.ts', oldSource.replace('1, 2', '1, 3'), { mtimeMs: 1000 });
+  const pre = await generatePreview({ fake, config, services: ms.services, jobId: 'job_stale_source' });
+  assert.equal(pre.result.modelCallsActual, 2);
+  fake.setFile('src/index.ts', oldSource.replace('1, 2', '1, 4'), { mtimeMs: 1000 });
+  await applyPreview({ fake, config, staged: pre.staged, previewJobId: 'job_stale_source' });
+  const status = await queryStatus({ fake, config });
+  assert.equal(status.freshness, 'stale');
+  assert.equal(status.sourceChanges, 1);
+  assert.deepEqual(status.stalePages.sort(), ['topic:cat-child', 'topic:cat-root']);
+  await assert.rejects(applyPreview({ fake, config, staged: pre.staged, previewJobId: 'job_stale_source' }), { code: 'PREVIEW_OUTDATED' });
+  const next = await generatePreview({ fake, config, services: ms.services, jobId: 'job_current_source' });
+  assert.equal(next.result.modelCallsActual, 2);
+  await applyPreview({ fake, config, staged: next.staged, previewJobId: 'job_current_source' });
+  assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+});
+
+test('目录依赖超出清单源条目上限时仍为尾部文件增量更新', async () => {
+  const { files } = importedFixture();
+  for (let i = 0; i < 100; i += 1) files['src/many/item-' + String(i).padStart(3, '0') + '.ts'] = 'export const n = 1;\n';
+  const tail = 'src/many/item-099.ts';
+  const fake = createFakeProject(files);
+  const config = rwConfig({ model: 'provider/model' });
+  const ms = makeServices({ complete: repoWikiModelResponse });
+  const initial = await generatePreview({ fake, config, services: ms.services });
+  await applyPreview({ fake, config, staged: initial.staged });
+  const root = parseWikiManifest(fake, config).pages.find((p) => p.id === 'topic:cat-root');
+  assert.ok(root.sources.some((s) => s.path === 'src'));
+  assert.ok(!root.sources.some((s) => s.path === tail));
+  fake.setFile(tail, 'export const n = 2;\n');
+  const status = await queryStatus({ fake, config });
+  assert.deepEqual(status.stalePages, ['topic:cat-root']);
+  const next = await generatePreview({ fake, config, services: ms.services, jobId: 'job_dir_tail' });
+  assert.equal(next.result.modelCallsActual, 1);
+  assert.deepEqual(next.result.pages.filter((p) => p.kind === 'narrative' && p.action === 'update').map((p) => p.id), ['topic:cat-root']);
+  await applyPreview({ fake, config, staged: next.staged, previewJobId: 'job_dir_tail' });
+  assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+});
+
+test('导入页在预览后被修改时保留文件并报告冲突', async () => {
+  const { files } = importedFixture();
+  const fake = createFakeProject(files);
+  const config = rwConfig();
+  const gen = await generatePreview({ fake, config, services: makeServices().services });
+  const changed = RW_DIR + '/content/项目概览/入口模块.md';
+  fake.setFile(changed, '# 外部修改\n');
+  const applied = await applyPreview({ fake, config, staged: gen.staged });
+  assert.ok(applied.result.conflicts.some((p) => p.reason === 'adoption-changed' && p.pageId === 'topic:cat-child'));
+  assert.equal(fake.files.get(changed).text, '# 外部修改\n');
+  assert.ok(!parseWikiManifest(fake, config).pages.some((p) => p.id === 'topic:cat-child'));
 });

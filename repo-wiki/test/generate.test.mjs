@@ -11,6 +11,7 @@ import { parseManifest } from '../lib/manifest.mjs';
 import { RepoWikiError } from '../lib/paths.mjs';
 import { utf8Bytes } from '../lib/util.mjs';
 import { createFakeProject, sha256Hex } from './helpers.mjs';
+import { applyPreview } from './flow.mjs';
 
 function sampleFiles() {
   return {
@@ -123,11 +124,8 @@ test('generate（无模型）：只输出静态事实层与 manifest 暂存，�
   assert.ok(jobCtx._progress.some((p) => p.phase === 'staging'));
   assert.equal(result.pages.every((p) => p.staged === true), true);
 
-  // 模拟应用后的仓库：带入已生成 wiki 与 manifest 再跑一次 → 全部 unchanged、不暂存、manifest 无变化
-  const appliedFiles = { ...sampleFiles() };
-  for (const [rel, content] of jobCtx._staged) appliedFiles[`docs/repo-wiki/${rel}`] = content;
-  const fake2 = createFakeProject(appliedFiles);
-  const jobCtx2 = makeJobCtx(fake2.project, {});
+  await applyPreview({ fake, staged: Object.fromEntries(jobCtx._staged) });
+  const jobCtx2 = makeJobCtx(fake.project, {});
   const result2 = await runGenerate(jobCtx2, services);
   assert.equal(result2.manifestStatus, 'ok');
   assert.equal(result2.summary.unchanged, 6);
@@ -274,7 +272,7 @@ test('generate：PII 扫描失败 fail-closed（不调用模型）；模型失�
   assert.equal(ctx2._staged.get('index.md').includes(failed2[0].file), false);
 });
 
-test('generate：只有叙述页需更新且全部失败/无可暂存内容时抛出 GENERATE_FAILED', async () => {
+test('generate：叙述页更新失败时只暂存待更新清单，保留正文', async () => {
   // 先用模型完成一轮并模拟已应用（静态页与部分叙述页）
   const fake = createFakeProject(sampleFiles());
   const baseServices = {
@@ -287,18 +285,17 @@ test('generate：只有叙述页需更新且全部失败/无可暂存内容时�
   for (const [rel, content] of firstCtx._staged) appliedFiles[`docs/repo-wiki/${rel}`] = content;
 
   // 第二次：更换模型使未生成叙述页需要更新；预算 1 只尝试 architecture（旧有条目）；
-  // PII 失败使唯一需生成页失败 → 事实页 unchanged、无暂存 → GENERATE_FAILED
+  // PII 失败时不暂存正文，保留待更新主题。
   const fake2 = createFakeProject(appliedFiles);
   const ctx2 = makeJobCtx(fake2.project, { model: 'provider/other-model', maxModelPagesPerRun: 1 });
   const failServices = {
     complete: async () => ({ text: '# never' }),
     pii: { scanAsync: async () => { throw new Error('pii down'); } },
   };
-  await assert.rejects(
-    () => createHandlers(failServices).jobs.generate(ctx2),
-    (err) => err instanceof RepoWikiError && err.code === 'GENERATE_FAILED',
-  );
-  assert.equal(ctx2._staged.size, 0);
+  const result = await createHandlers(failServices).jobs.generate(ctx2);
+  assert.equal(result.summary.failed, 1);
+  assert.deepEqual([...ctx2._staged.keys()].sort(), ['_preview.json', 'manifest.json']);
+  assert.ok(parseManifest(ctx2._staged.get('manifest.json')).manifest.pendingPages.includes('architecture'));
 });
 
 test('generateNarrativePage：超时/取消/空输出/HTML 剥离/预算截断/输出脱敏/输出扫描失败均 fail-closed 且不重试', async () => {

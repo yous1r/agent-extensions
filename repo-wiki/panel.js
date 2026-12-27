@@ -21,6 +21,7 @@ const h = wb.h;
 const PLUGIN_ID = 'repo-wiki';
 const API_BASE = `/api/plugins/${PLUGIN_ID}/projects`;
 const POLL_MS = 800;
+const SOURCE_CHECK_MS = 30_000;
 const PANEL_STYLE_ID = 'repo-wiki-panel-styles';
 const TEST_HOOK =
   typeof window !== 'undefined' &&
@@ -159,9 +160,28 @@ function sourceRefPath(raw) {
   return String(raw ?? '').trim().replace(/:\d+(?:-\d+)?$/, '').replace(/^\.\//, '');
 }
 
+function sourceRange(raw) {
+  const match = /^L?(\d+)(?:-L?(\d+))?$/i.exec(raw ?? '');
+  if (!match) return {};
+  return { startLine: Number(match[1]), endLine: Number(match[2] ?? match[1]) };
+}
+
+function headingAnchor(text) {
+  return String(text).trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').trim().replace(/\s+/g, '-');
+}
+
 function classifyLink(raw) {
   const url = String(raw ?? '').trim();
   if (url === '' || /[\x00-\x1f\x7f]/.test(url)) return { kind: 'unsafe' };
+  if (url.startsWith('#')) {
+    try {
+      const anchor = decodeURIComponent(url.slice(1));
+      if (anchor) return { kind: 'anchor', anchor };
+    } catch {
+      // Malformed percent escape.
+    }
+    return { kind: 'unsafe' };
+  }
   if (/^file:\/\//i.test(url)) {
     const rest = url.replace(/^file:\/\//i, '');
     const hashIdx = rest.indexOf('#');
@@ -218,12 +238,12 @@ function parseInline(text, opts) {
               'aria-label': `查看源码片段：${clean}`,
               onClick: (event) => {
                 event?.preventDefault?.();
-                opts.onSourceRef(clean);
+                opts.onSourceRef(content);
               },
               onKeyDown: (event) => {
                 if (event?.key === 'Enter' || event?.key === ' ') {
                   event?.preventDefault?.();
-                  opts.onSourceRef(clean);
+                  opts.onSourceRef(content);
                 }
               },
             },
@@ -262,6 +282,18 @@ function parseInline(text, opts) {
               label,
             ),
           );
+        } else if (cls.kind === 'anchor') {
+          out.push(h('a', {
+            href: '#' + encodeURIComponent(cls.anchor),
+            class: 'repo-wiki-link',
+            onClick: (event) => {
+              event?.preventDefault?.();
+              const article = event?.currentTarget?.closest?.('.repo-wiki-article');
+              const target = Array.from(article?.querySelectorAll('[data-wiki-anchor]') ?? [])
+                .find((node) => node.getAttribute('data-wiki-anchor') === cls.anchor);
+              target?.scrollIntoView?.({ block: 'start' });
+            },
+          }, label));
         } else if (cls.kind === 'source') {
           out.push(
             h(
@@ -272,12 +304,12 @@ function parseInline(text, opts) {
                 title: `查看源码片段：${cls.file}${cls.hash ? ` #${cls.hash}` : ''}`,
                 onClick: (event) => {
                   event?.preventDefault?.();
-                  opts.onSourceRef?.(cls.file);
+                  opts.onSourceRef?.(cls.file, sourceRange(cls.hash));
                 },
                 onKeyDown: (event) => {
                   if (event?.key === 'Enter' || event?.key === ' ') {
                     event?.preventDefault?.();
-                    opts.onSourceRef?.(cls.file);
+                    opts.onSourceRef?.(cls.file, sourceRange(cls.hash));
                   }
                 },
               },
@@ -383,7 +415,7 @@ function renderMarkdownSafe(markdown, opts = {}) {
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = Math.min(6, heading[1].length);
-      nodes.push(hh(`h${level}`, { class: 'repo-wiki-heading' }, parseInline(heading[2], inlineOpts)));
+      nodes.push(hh(`h${level}`, { class: 'repo-wiki-heading', 'data-wiki-anchor': headingAnchor(heading[2]) }, parseInline(heading[2], inlineOpts)));
       i += 1;
       continue;
     }
@@ -496,12 +528,6 @@ function clockUuid() {
     // ignore
   }
   return `client-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
-}
-
-function joinProjectPath(projectPath, rel) {
-  const base = String(projectPath ?? '').replace(/[\\/]+$/, '');
-  const suffix = String(rel ?? '').replace(/^[\\/]+/, '').replace(/\\/g, '/');
-  return `${base}/${suffix}`;
 }
 
 function orderNavHierarchy(pages) {
@@ -672,6 +698,7 @@ function createPanelController(props, panelVisibleAccessor) {
   let previewCache = {};
   let jobsSynced = false;
   let autoAttemptKey = null;
+  let previousProjectKey = null;
   const terminalHandled = new Set();
 
   const win = typeof window !== 'undefined' ? window : globalThis;
@@ -747,6 +774,7 @@ function createPanelController(props, panelVisibleAccessor) {
     setActiveJobId(null);
     setActiveJob(null);
     setJobError('');
+    setSubmitting(false);
     setLastApplyResult(null);
     setSelectedPageId('index');
     setViewMode('current');
@@ -755,7 +783,6 @@ function createPanelController(props, panelVisibleAccessor) {
     contentCache = {};
     previewCache = {};
     jobsSynced = false;
-    autoAttemptKey = null;
     setSearchQuery('');
     setSourceView(null);
     setConfirmModal(null);
@@ -910,7 +937,7 @@ function createPanelController(props, panelVisibleAccessor) {
 
   function selectPage(id) {
     setSelectedPageId(id);
-    setSourceView(null);
+    closeSourceRef();
   }
 
   function onWikiLink(file) {
@@ -1048,11 +1075,36 @@ function createPanelController(props, panelVisibleAccessor) {
       contextGen += 1;
       const gen = contextGen;
       if (disposed) return;
+      if (previousProjectKey !== deps.ctx.key) autoAttemptKey = null;
+      previousProjectKey = deps.ctx.key;
       resetForContext();
       if (!deps.visible || deps.ctx.projectPath === '') return;
       void loadConfig(gen);
       void refreshStatus(gen, deps.ctx);
       void refreshJobs(gen, deps.ctx);
+    },
+  );
+
+  /* -------- 可见时定期检查源码改动 -------- */
+  createEffect(
+    () => ({ key: currentContext().key, visible: isVisible(), enabled: pluginConfig().autoUpdate === true }),
+    ({ visible, enabled }) => {
+      const ctx = currentContext();
+      if (disposed || !visible || !enabled || !ctx.projectPath) return;
+      const gen = contextGen;
+      let checking = false;
+      const timer = setWinInterval(async () => {
+        if (disposed || gen !== contextGen || checking || statusLoading() || activeJobId() || submitting()) return;
+        checking = true;
+        jobsSynced = false;
+        try {
+          await refreshStatus(gen, ctx);
+          if (!disposed && gen === contextGen) await refreshJobs(gen, ctx);
+        } finally {
+          checking = false;
+        }
+      }, SOURCE_CHECK_MS);
+      return () => clearWinInterval(timer);
     },
   );
 
@@ -1216,11 +1268,14 @@ function createPanelController(props, panelVisibleAccessor) {
     const importedBaseline = st.imported === true && st.manifestStatus === 'missing';
     const needsUpdate = importedBaseline || st.freshness === 'stale' || st.freshness === 'not-generated';
     if (!needsUpdate) return;
+    if (st.modelDisabled && st.sourceChanges === 0 && st.pendingPages?.length &&
+      st.stalePages?.every((id) => st.pendingPages.includes(id)) && !st.warnings?.includes('apply-incomplete')) return;
     const key = [
       ctx.key,
       st.freshness ?? '',
       st.generatedAt ?? '',
       st.manifestStatus ?? '',
+      st.updateKey ?? '',
       Array.isArray(st.stalePages) ? st.stalePages.join(',') : '',
       st.modelDisabled === true ? '1' : '0',
     ].join('|');
@@ -1484,18 +1539,20 @@ function createPanelController(props, panelVisibleAccessor) {
     });
   }
 
-  function openSourceRef(relPath) {
+  function openSourceRef(relPath, range = sourceRange(/:(\d+(?:-\d+)?)$/.exec(relPath)?.[1])) {
     const clean = sourceRefPath(relPath);
     if (!clean) return;
     const ctx = currentContext();
     const gen = contextGen;
     const seq = ++sourceSeq;
     setSourceView({ path: clean, loading: true, text: '', error: '', truncated: false });
-    const abs = ctx.projectPath === '' ? clean : joinProjectPath(ctx.projectPath, clean);
-    const url = `/api/file?path=${encodeURIComponent(abs)}&hostId=${encodeURIComponent(ctx.hostId)}`;
     Promise.resolve()
-      .then(() => wb.api(url))
-      .then((res) => {
+      .then(() => wb.api(API_BASE + '/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostId: ctx.hostId, projectPath: ctx.projectPath, method: 'source', params: { path: clean, ...range } }),
+      }))
+      .then(({ result: res } = {}) => {
         if (disposed || gen !== contextGen || seq !== sourceSeq) return;
         if (res?.binary === true || typeof res?.text !== 'string') {
           setSourceView({ path: clean, loading: false, text: '', error: '二进制或不可预览文件', truncated: false });
@@ -2069,7 +2126,7 @@ function renderMainPane(c) {
       renderMarkdownSafe(content.text, {
         h,
         onWikiLink: (file) => c.onWikiLink(file),
-        onSourceRef: (rel) => c.openSourceRef(rel),
+        onSourceRef: (rel, range) => c.openSourceRef(rel, range),
       }),
       content.truncated
         ? h('div', { class: 'repo-wiki-banner warn' }, '页面内容较大，仅显示前 512 KiB 预览。')

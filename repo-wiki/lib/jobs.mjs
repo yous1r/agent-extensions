@@ -7,7 +7,7 @@
  * 插件只经宿主注入的 jobCtx/project 与宿主服务（complete/pii）工作，不接触 Provider 凭据。
  */
 import { PLUGIN_VERSION, resolveConfig } from './config.mjs';
-import { filterTreeEntries, scanProject, shouldTrackPath } from './scan.mjs';
+import { filterTreeEntries, isBinaryExtension, scanProject, shouldTrackPath } from './scan.mjs';
 import { computeFactsDigest, extractFacts, renderIndexPage } from './facts.mjs';
 import {
   MANIFEST_MAX_BYTES,
@@ -29,13 +29,36 @@ import {
   loadExcerpts,
   mergeUsage,
 } from './generate.mjs';
-import { REPOWIKI_META_FILE, RepoWikiError, assertSafeManagedFile, joinPosix } from './paths.mjs';
+import { MAX_SOURCE_READ_BYTES, REPOWIKI_META_FILE, RepoWikiError, assertSafeManagedFile, joinPosix, normalizeRelPath } from './paths.mjs';
 import { readTopicCatalog } from './repowiki.mjs';
-import { isRecord, utf8Bytes } from './util.mjs';
+import { canonicalJson, isRecord, utf8Bytes } from './util.mjs';
 
 const APPLY_PAGE_MAX_BYTES = 512 * 1024;
 const STATUS_READ_BUDGET_BYTES = 2 * 1024 * 1024;
 const STATUS_READ_BUDGET_PAGES = 16;
+const PREVIEW_BASELINE_MAX_BYTES = 384 * 1024;
+const HEX_HASH = /^[a-f0-9]{64}$/;
+
+function sourceEntries(entries) {
+  return entries.map((e) => [e.path, e.type, e.type === 'file' ? e.size ?? null : null, e.type === 'file' ? e.mtimeMs ?? null : null]);
+}
+
+async function gitSourcePaths(project, outputDir, signal) {
+  try {
+    const git = await project.gitState?.({ signal });
+    const paths = new Set();
+    for (const raw of git?.changedPaths ?? []) {
+      try {
+        const path = normalizeRelPath(raw);
+        if (shouldTrackPath(path, outputDir)) paths.add(path);
+      } catch { /* ignore paths outside the scan */ }
+    }
+    return { paths: [...paths].sort(), truncated: git?.truncated === true };
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
+    return { paths: [], truncated: false };
+  }
+}
 
 function errorCodeOf(err) {
   return err && typeof err === 'object' && typeof err.code === 'string' ? err.code : 'GENERATE_FAILED';
@@ -72,7 +95,7 @@ async function readManifest(project, outputDir, signal) {
     }
     throw err;
   }
-  return parseManifest(res.text);
+  return { ...parseManifest(res.text), fingerprint: hashContent(res.text) };
 }
 
 async function readExistingOutputs(project, outputDir, files, signal) {
@@ -122,12 +145,24 @@ export async function runGenerate(jobCtx, services) {
   const warnings = [];
 
   jobCtx.progress({ phase: 'scanning', done: 0, total: 0 });
+  const git = await gitSourcePaths(project, outputDir, signal);
   const snapshot = await scanProject(project, {
     maxFiles: config.scanMaxFiles,
     outputDir,
     signal,
     onProgress: (p) => jobCtx.progress({ phase: 'scanning', done: p.done, total: p.total }),
   });
+  const scannedHashes = new Map(snapshot.files.map((f) => [f.path, f.sha256]));
+  let baseline = {
+    outputDir,
+    entries: sourceEntries(snapshot.entries),
+    treeTruncated: snapshot.truncated || git.truncated || snapshot.skipped.some((f) => f.reason === 'read-error'),
+    git: git.paths.map((path) => [path, scannedHashes.get(path) ?? null]),
+  };
+  if (utf8Bytes(JSON.stringify(baseline)) > PREVIEW_BASELINE_MAX_BYTES) {
+    baseline = { outputDir, entries: [], treeTruncated: true, git: [] };
+    warnings.push('snapshot-budget');
+  }
   jobCtx.progress({ phase: 'facts' });
   const facts = extractFacts(snapshot, { projectName });
   const factsDigest = computeFactsDigest(facts);
@@ -142,21 +177,20 @@ export async function runGenerate(jobCtx, services) {
     : null;
   if (catalogInfo !== null && catalogInfo.source === 'none') warnings.push('repowiki-catalog-none');
   if (catalogInfo !== null && catalogInfo.source === 'imported') warnings.push('repowiki-catalog-imported');
+  if (catalogInfo?.source !== 'imported' && config.repoWikiLayout &&
+    manifestResult.manifest?.pages.some((p) => p.id.startsWith('topic:'))) {
+    throw new RepoWikiError('REPOWIKI_CATALOG_INVALID', '无法读取已导入的主题目录，请恢复有效的 RepoWiki 元数据后再更新');
+  }
   let structuralChange = false;
-  if (config.repoWikiLayout === true) {
-    try {
-      const prevSnap = decodeSnapshotState(await project.state.get('scan-snapshot'));
-      if (prevSnap !== null && !prevSnap.treeTruncated && !snapshot.treeTruncated) {
-        const prevKeys = new Set(prevSnap.entries.map((e) => `${e.type}:${e.path}`));
-        const curKeys = new Set((snapshot.entries ?? []).map((e) => `${e.type}:${e.path}`));
-        if (prevKeys.size !== curKeys.size) structuralChange = true;
-        else {
-          for (const key of curKeys) if (!prevKeys.has(key)) { structuralChange = true; break; }
-        }
-      }
-    } catch {
-      structuralChange = false;
+  let prevSnap = null;
+  try {
+    prevSnap = decodeSnapshotState(await project.state.get('scan-snapshot'), outputDir);
+    if (config.repoWikiLayout && prevSnap !== null && !prevSnap.treeTruncated && !snapshot.truncated) {
+      const before = new Map(prevSnap.entries.map((e) => [e.path, e.type]));
+      structuralChange = before.size !== snapshot.entries.length || snapshot.entries.some((e) => before.get(e.path) !== e.type);
     }
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
   }
   const candidateFiles = collectCandidateFiles({
     snapshot,
@@ -253,20 +287,17 @@ export async function runGenerate(jobCtx, services) {
   }
 
   // RepoWiki 元数据随最终页面状态（含失败页）重新计算
-  if (config.repoWikiLayout === true) {
-    for (const page of plan.pages) {
-      if (page.kind === 'narrative' && page.action === 'failed') {
-        page.present = page.filePresentBefore === true;
-      }
-    }
-    recomputeRepoWikiMetadataPage(plan, { nowIso });
-  }
-
   // 暂存变更页面（不写项目文件）
   jobCtx.progress({ phase: 'staging', done: 0, total: plan.pages.length });
   const stagedFiles = [];
   let stagedIndex = 0;
-  for (const page of plan.pages) {
+  for (let i = 0; i < plan.pages.length; i += 1) {
+    if (plan.pages[i].kind === 'artifact') {
+      plan.deletions = plan.deletions.filter((d) => !plan.pages.some((p) => p.id === d.id && !p.staged));
+    }
+    const page = plan.pages[i].kind === 'artifact' && plan.repoWiki
+      ? recomputeRepoWikiMetadataPage(plan, { nowIso })
+      : plan.pages[i];
     if (signal?.aborted) throw new RepoWikiError('ABORTED', '生成已取消');
     stagedIndex += 1;
     if ((page.action === 'create' || page.action === 'update') && typeof page.markdown === 'string') {
@@ -278,6 +309,7 @@ export async function runGenerate(jobCtx, services) {
         if (isAbortError(err, signal)) throw new RepoWikiError('ABORTED', '生成已取消');
         page.action = 'failed';
         page.staged = false;
+        page.present = page.filePresentBefore === true;
         page.errorCode = errorCodeOf(err);
         page.errorMessage = shortMessage(err);
         failures.push({ pageId: page.id, file: page.file, errorCode: page.errorCode });
@@ -295,11 +327,13 @@ export async function runGenerate(jobCtx, services) {
     pluginVersion: PLUGIN_VERSION,
     model: config.model || null,
   });
-  let manifestChanged = false;
-  if (manifestResult.status !== 'ok' || !manifestDraftsEqual(manifestResult.manifest, draft)) {
+  const manifestChanged = manifestResult.status !== 'ok' || !manifestDraftsEqual(manifestResult.manifest, draft);
+  const sourceVersion = hashContent(JSON.stringify(baseline));
+  const refreshBaseline = !baseline.treeTruncated && (prevSnap?.sourceVersion !== sourceVersion || prevSnap?.incomplete || plan.oldManifest?.incompleteApply) &&
+    plan.pages.every((p) => !['skip-user-modified', 'failed'].includes(p.action));
+  if (stagedFiles.length > 0 || manifestChanged || refreshBaseline) {
     const serialized = serializeManifest(draft);
     await jobCtx.stageFile('manifest.json', serialized);
-    manifestChanged = true;
     stagedFiles.push('manifest.json');
   }
 
@@ -316,12 +350,14 @@ export async function runGenerate(jobCtx, services) {
       model: config.model || null,
       generatedAt: nowIso,
       pluginVersion: PLUGIN_VERSION,
+      baseManifestHash: manifestResult.fingerprint ?? null,
+      baseline,
       pages: plan.pages
-        .filter((p) => p.action === 'create' || p.action === 'update')
+        .filter((p) => p.action === 'create' || p.action === 'update' || p.adopt === true)
         .map((p) => ({
           id: p.id,
           file: p.file,
-          action: p.action,
+          action: p.adopt === true ? 'adopt' : p.action,
           overwrite: p.overwrite === true,
           expectedOldHash: p.expectedOldHash ?? null,
           conflictExisting: p.conflictExisting === true,
@@ -329,7 +365,7 @@ export async function runGenerate(jobCtx, services) {
       deletions: plan.deletions.map((d) => ({ id: d.id, file: d.file, oldContentHash: d.entry.contentHash })),
       manifestChanged,
     };
-    await jobCtx.stageFile('_preview.json', `${JSON.stringify(previewMeta, null, 2)}\n`);
+    await jobCtx.stageFile('_preview.json', JSON.stringify(previewMeta));
     stagedFiles.push('_preview.json');
   }
 
@@ -392,17 +428,28 @@ function validatePreviewMeta(raw) {
   if (typeof raw.outputDir !== 'string') throw new RepoWikiError('INVALID_PREVIEW', '预览元数据缺少 outputDir');
   if (!Array.isArray(raw.pages)) throw new RepoWikiError('INVALID_PREVIEW', '预览元数据缺少 pages');
   if (!Array.isArray(raw.deletions)) throw new RepoWikiError('INVALID_PREVIEW', '预览元数据缺少 deletions');
+  if (raw.baseManifestHash !== undefined && raw.baseManifestHash !== null && !HEX_HASH.test(raw.baseManifestHash)) {
+    throw new RepoWikiError('INVALID_PREVIEW', '预览清单指纹无效');
+  }
+  if (raw.baseline !== undefined && (decodeSnapshotState({ schemaVersion: 1, ...raw.baseline }, raw.outputDir) === null ||
+    utf8Bytes(JSON.stringify(raw.baseline)) > PREVIEW_BASELINE_MAX_BYTES)) {
+    throw new RepoWikiError('INVALID_PREVIEW', '预览扫描基线无效');
+  }
+  const seenFiles = new Set();
   for (const p of raw.pages) {
-    if (!isRecord(p) || typeof p.id !== 'string' || typeof p.file !== 'string') {
+    if (!isRecord(p) || typeof p.id !== 'string' || typeof p.file !== 'string' ||
+      !['create', 'update', 'adopt'].includes(p.action) || seenFiles.has(p.file)) {
       throw new RepoWikiError('INVALID_PREVIEW', '预览页面条目非法');
     }
     assertSafeManagedFile(p.file);
+    seenFiles.add(p.file);
   }
   for (const d of raw.deletions) {
-    if (!isRecord(d) || typeof d.id !== 'string' || typeof d.file !== 'string') {
+    if (!isRecord(d) || typeof d.id !== 'string' || typeof d.file !== 'string' || seenFiles.has(d.file)) {
       throw new RepoWikiError('INVALID_PREVIEW', '预览删除条目非法');
     }
     assertSafeManagedFile(d.file);
+    seenFiles.add(d.file);
     if (typeof d.oldContentHash !== 'string' || !/^[a-f0-9]{64}$/.test(d.oldContentHash)) {
       throw new RepoWikiError('INVALID_PREVIEW', '预览删除条目缺少旧哈希');
     }
@@ -511,6 +558,10 @@ export async function runApply(jobCtx) {
   const oldManifestResult = await readManifest(project, outputDir, signal);
   const oldManifest = oldManifestResult.status === 'ok' ? oldManifestResult.manifest : null;
   const oldByFile = new Map((oldManifest?.pages ?? []).map((p) => [p.file, p]));
+  if ((previewMeta.baseManifestHash ?? null) !== (oldManifestResult.fingerprint ?? null) &&
+    !(oldManifest?.appliedPreview === previewJobId && oldManifest.incompleteApply)) {
+    throw new RepoWikiError('PREVIEW_OUTDATED', '已有更新的 Wiki 清单，请重新生成预览');
+  }
 
   const stateCache = new Map();
   async function readCurrent(file) {
@@ -543,6 +594,24 @@ export async function runApply(jobCtx) {
   const writesToDo = [];
   const alreadyApplied = [];
   const conflicts = [];
+  const adopted = [];
+  const adoptionPlans = previewMeta.pages.filter((p) => p.action === 'adopt');
+  if (adoptionPlans.length > 0) {
+    const catalog = config.repoWikiLayout ? await readTopicCatalog(project, outputDir, signal) : null;
+    const byFile = new Map((catalog?.topics ?? []).map((t) => [t.file, t.id]));
+    for (const item of adoptionPlans) {
+      const entry = draftByFile.get(item.file);
+      const trusted = catalog?.source === 'imported' && catalog.exported && catalog.dir === outputDir &&
+        (byFile.get(item.file) === item.id || item.file === REPOWIKI_META_FILE);
+      const current = await readCurrent(item.file);
+      if (!trusted || entry?.generatedBy !== 'imported' || entry.id !== item.id ||
+        entry.contentHash !== item.expectedOldHash || entry.contentHash !== current.sha256 || entry.bytes !== current.bytes) {
+        conflicts.push({ pageId: item.id, file: item.file, reason: 'adoption-changed' });
+      } else {
+        adopted.push({ pageId: item.id, file: item.file, bytes: entry.bytes, sha256: entry.contentHash });
+      }
+    }
+  }
   for (const planPage of pagePlans) {
     const current = await readCurrent(planPage.file);
     const oldEntry = oldByFile.get(planPage.file) ?? null;
@@ -556,8 +625,8 @@ export async function runApply(jobCtx) {
       continue;
     }
     let allowed = false;
-    if (!current.exists) allowed = true;
-    else if (current.sha256 !== null && oldEntry !== null && current.sha256 === oldEntry.contentHash) allowed = true;
+    if (!current.exists) allowed = metaExpected === null;
+    else if (current.sha256 !== null && oldEntry !== null && current.sha256 === oldEntry.contentHash && current.sha256 === metaExpected) allowed = true;
     else if (current.sha256 !== null && planPage.meta.overwrite === true && metaExpected !== null && current.sha256 === metaExpected) allowed = true;
     if (allowed) writesToDo.push(planPage);
     else conflicts.push({
@@ -585,6 +654,15 @@ export async function runApply(jobCtx) {
       deletionConflicts.push({ pageId: del.id, file: del.file, reason: 'modified-or-stale-manifest' });
     }
   }
+  const moves = new Map(previewMeta.deletions.filter((d) => pagePlans.some((p) => p.id === d.id)).map((d) => [d.id, d.file]));
+  const blockedMoves = new Set(deletionConflicts.map((d) => d.pageId));
+  for (let i = writesToDo.length - 1; i >= 0; i -= 1) {
+    const page = writesToDo[i];
+    if (moves.has(page.id) && blockedMoves.has(page.id)) {
+      writesToDo.splice(i, 1);
+      conflicts.push({ pageId: page.id, file: page.file, reason: 'previous-path-modified' });
+    }
+  }
 
   // 逐页原子写 + 渐进更新 manifest，保证磁盘文件与清单一致
   const applied = [];
@@ -596,10 +674,12 @@ export async function runApply(jobCtx) {
     generator: draftManifest.generator,
     lastAppliedAt: nowIso,
     lastModel: previewMeta.model ?? null,
+    appliedPreview: previewJobId,
+    pendingPages: draftManifest.pendingPages,
   };
   async function persistWorkingManifest() {
     const pages = [...workingEntries.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const manifestObj = normalizeManifest({ ...baseMeta, pages });
+    const manifestObj = normalizeManifest({ ...baseMeta, incompleteApply: true, pages });
     const text = serializeManifest(manifestObj);
     await project.writeText(joinPosix(outputDir, 'manifest.json'), text, {
       scopeDir: outputDir,
@@ -608,9 +688,7 @@ export async function runApply(jobCtx) {
     });
   }
 
-  jobCtx.progress({ phase: 'writing', done: 0, total: writesToDo.length });
-  let writeIndex = 0;
-  for (const planPage of writesToDo) {
+  async function writePage(planPage) {
     if (signal?.aborted) throw new RepoWikiError('ABORTED', '应用已取消');
     const oldEntry = oldByFile.get(planPage.file) ?? null;
     try {
@@ -619,7 +697,7 @@ export async function runApply(jobCtx) {
         maxBytes: APPLY_PAGE_MAX_BYTES,
         signal,
       });
-      workingEntries.set(planPage.file, planPage.entry);
+      if (!moves.has(planPage.id) || !workingEntries.has(moves.get(planPage.id))) workingEntries.set(planPage.file, planPage.entry);
       await persistWorkingManifest();
       applied.push({
         pageId: planPage.id,
@@ -638,8 +716,12 @@ export async function runApply(jobCtx) {
         errorMessage: shortMessage(err),
       });
     }
-    writeIndex += 1;
-    jobCtx.progress({ phase: 'writing', done: writeIndex, total: writesToDo.length });
+  }
+  const topicWrites = writesToDo.filter((p) => p.file !== REPOWIKI_META_FILE);
+  jobCtx.progress({ phase: 'writing', done: 0, total: topicWrites.length });
+  for (const [index, page] of topicWrites.entries()) {
+    await writePage(page);
+    jobCtx.progress({ phase: 'writing', done: index + 1, total: topicWrites.length });
   }
 
   // 删除过期受管页（仅哈希匹配，删除后更新清单）
@@ -648,9 +730,15 @@ export async function runApply(jobCtx) {
   let deleteIndex = 0;
   for (const del of deletePlans) {
     if (signal?.aborted) throw new RepoWikiError('ABORTED', '应用已取消');
+    if (moves.has(del.id) && ![...applied, ...alreadyApplied].some((p) => p.pageId === del.id)) {
+      deletionConflicts.push({ pageId: del.id, file: del.file, reason: 'replacement-not-applied' });
+      continue;
+    }
     try {
       await project.deleteFile(joinPosix(outputDir, del.file), { scopeDir: outputDir });
       workingEntries.delete(del.file);
+      const replacement = draftManifest.pages.find((p) => p.id === del.id);
+      if (replacement && moves.has(del.id)) workingEntries.set(replacement.file, replacement);
       await persistWorkingManifest();
       deleted.push(del.file);
     } catch (err) {
@@ -664,6 +752,14 @@ export async function runApply(jobCtx) {
     }
     deleteIndex += 1;
     jobCtx.progress({ phase: 'deleting', done: deleteIndex, total: deletePlans.length });
+  }
+  const metadataWrite = writesToDo.find((p) => p.file === REPOWIKI_META_FILE);
+  if (metadataWrite) {
+    if (conflicts.length || failedPages.length || deletionConflicts.length || failedDeletes.length) {
+      conflicts.push({ pageId: metadataWrite.id, file: metadataWrite.file, reason: 'topics-incomplete' });
+    } else {
+      await writePage(metadataWrite);
+    }
   }
 
   // 汇总最终清单：草稿条目为主，冲突/失败页保留旧条目，删除冲突/失败保留旧条目
@@ -706,9 +802,17 @@ export async function runApply(jobCtx) {
   }
   // 清理被删文件对应条目
   for (const file of deleted) finalMap.delete(file);
+  for (const [id, oldFile] of moves) {
+    if (finalMap.has(oldFile)) {
+      const replacement = draftManifest.pages.find((p) => p.id === id);
+      if (replacement) finalMap.delete(replacement.file);
+    }
+  }
 
+  const incomplete = conflicts.length + deletionConflicts.length + failedPages.length + failedDeletes.length > 0;
   const finalManifest = normalizeManifest({
     ...baseMeta,
+    incompleteApply: incomplete,
     pages: [...finalMap.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
   });
   const finalText = serializeManifest(finalManifest);
@@ -723,17 +827,7 @@ export async function runApply(jobCtx) {
   // 保存扫描快照（供 status 快速过期判断）
   jobCtx.progress({ phase: 'snapshot' });
   try {
-    const tree = await project.tree({
-      maxDepth: 8,
-      maxEntries: Math.min(config.scanMaxFiles * 2 + 500, 20000),
-      signal,
-    });
-    const entries = filterTreeEntries(tree.entries ?? [], outputDir).map((e) => [
-      e.path,
-      e.type,
-      typeof e.size === 'number' ? e.size : null,
-      typeof e.mtimeMs === 'number' ? e.mtimeMs : null,
-    ]);
+    const baseline = previewMeta.baseline ?? { outputDir, entries: [], treeTruncated: true, git: [] };
     const outputs = {};
     for (const page of finalManifest.pages) {
       const appliedInfo = applied.find((a) => a.file === page.file);
@@ -769,10 +863,11 @@ export async function runApply(jobCtx) {
     }
     await project.state.set('scan-snapshot', {
       schemaVersion: 1,
-      entries,
+      ...baseline,
       outputs,
       savedAt: nowIso,
-      treeTruncated: tree.truncated === true,
+      sourceVersion: hashContent(JSON.stringify(baseline)),
+      incomplete,
     });
   } catch (err) {
     if (isAbortError(err, signal)) throw new RepoWikiError('ABORTED', '应用已取消');
@@ -801,6 +896,7 @@ export async function runApply(jobCtx) {
     outputDir,
     applied,
     alreadyApplied,
+    adopted,
     conflicts,
     deletionConflicts,
     failedPages,
@@ -815,8 +911,8 @@ export async function runApply(jobCtx) {
   return result;
 }
 
-function decodeSnapshotState(raw) {
-  if (!isRecord(raw) || raw.schemaVersion !== 1 || !Array.isArray(raw.entries)) return null;
+function decodeSnapshotState(raw, outputDir) {
+  if (!isRecord(raw) || raw.schemaVersion !== 1 || raw.outputDir !== outputDir || !Array.isArray(raw.entries)) return null;
   const entries = [];
   for (const item of raw.entries) {
     if (!Array.isArray(item) || item.length < 2) return null;
@@ -831,9 +927,14 @@ function decodeSnapshotState(raw) {
     });
   }
   const outputs = isRecord(raw.outputs) ? raw.outputs : {};
+  const git = new Map((Array.isArray(raw.git) ? raw.git : []).filter((item) => Array.isArray(item) &&
+    typeof item[0] === 'string' && (item[1] === null || HEX_HASH.test(item[1]))));
   return {
     entries,
     outputs,
+    git,
+    incomplete: raw.incomplete === true,
+    sourceVersion: typeof raw.sourceVersion === 'string' ? raw.sourceVersion : null,
     savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : null,
     treeTruncated: raw.treeTruncated === true,
   };
@@ -957,7 +1058,7 @@ export async function runStatus(queryCtx) {
 
   let snapshot = null;
   try {
-    snapshot = decodeSnapshotState(await project.state.get('scan-snapshot'));
+    snapshot = decodeSnapshotState(await project.state.get('scan-snapshot'), outputDir);
   } catch (err) {
     if (isAbortError(err, signal)) throw new RepoWikiError('ABORTED', '查询已取消');
     snapshot = null;
@@ -979,23 +1080,7 @@ export async function runStatus(queryCtx) {
     warnings.push(`tree-failed:${errorCodeOf(err)}`);
   }
 
-  let gitChangedPaths = [];
-  if (typeof project.gitState === 'function') {
-    try {
-      const gs = await project.gitState({ signal });
-      if (gs && Array.isArray(gs.changedPaths)) {
-        gitChangedPaths = gs.changedPaths.filter((p) => {
-          try {
-            return shouldTrackPath(p, outputDir);
-          } catch {
-            return false;
-          }
-        });
-      }
-    } catch {
-      // 非 Git 仓库或 git 查询失败忽略
-    }
-  }
+  const git = await gitSourcePaths(project, outputDir, signal);
 
   const snapshotUsable = snapshot !== null && !snapshot.treeTruncated && !treeTruncated && treeEntries !== null;
   if (snapshot !== null && (snapshot.treeTruncated || treeTruncated)) warnings.push('tree-truncated');
@@ -1013,7 +1098,8 @@ export async function runStatus(queryCtx) {
         continue;
       }
       if (current.type !== oldEntry.type) structuralChange = true;
-      if ((current.size ?? null) !== (oldEntry.size ?? null) || (current.mtimeMs ?? null) !== (oldEntry.mtimeMs ?? null)) {
+      if (current.type !== oldEntry.type || (current.type === 'file' &&
+        ((current.size ?? null) !== oldEntry.size || (current.mtimeMs ?? null) !== oldEntry.mtimeMs))) {
         changedPaths.add(p);
       }
     }
@@ -1024,9 +1110,34 @@ export async function runStatus(queryCtx) {
       }
     }
   }
-  for (const p of gitChangedPaths) {
-    if (treeEntries === null || !treeEntries.some((e) => e.path === p)) structuralChange = true;
-    changedPaths.add(p);
+  const treeByPath = new Map((treeEntries ?? []).map((e) => [e.path, e]));
+  const gitHashes = [];
+  let gitReadBudget = STATUS_READ_BUDGET_BYTES;
+  let gitReads = 0;
+  let gitUnknown = git.truncated;
+  if (snapshotUsable) {
+    for (const path of new Set([...git.paths, ...snapshot.git.keys()])) {
+      const current = treeByPath.get(path);
+      const before = snapshot.git.get(path);
+      if (before === undefined && current === undefined) structuralChange = true;
+      if (before === undefined) changedPaths.add(path);
+      if (current?.type !== 'file' || (before === null && !changedPaths.has(path))) continue;
+      if ((current.size ?? 0) > MAX_SOURCE_READ_BYTES) continue;
+      if (++gitReads > 128 || (current.size ?? MAX_SOURCE_READ_BYTES) > gitReadBudget) {
+        gitUnknown = true;
+        break;
+      }
+      try {
+        const res = await project.readText(path, { maxBytes: Math.min(gitReadBudget, MAX_SOURCE_READ_BYTES), signal });
+        gitReadBudget -= res.bytes ?? utf8Bytes(res.text ?? '');
+        const hash = HEX_HASH.test(res.sha256) ? res.sha256 : hashContent(res.text ?? '');
+        gitHashes.push([path, hash]);
+        if (typeof before === 'string' && hash !== before) changedPaths.add(path);
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err;
+        if (typeof before === 'string') gitUnknown = true;
+      }
+    }
   }
 
   const outputs = snapshot?.outputs && isRecord(snapshot.outputs) ? snapshot.outputs : {};
@@ -1037,8 +1148,12 @@ export async function runStatus(queryCtx) {
   const changedPathList = [...changedPaths];
   const hitsChanged = (sourcePath) => changedPaths.has(sourcePath) ||
     changedPathList.some((c) => c.startsWith(`${sourcePath}/`));
-  const pageOrderIndex = new Map(manifest.pages.map((p, i) => [p.id, i]));
-  void pageOrderIndex;
+  const pendingPages = manifest.pendingPages ?? [];
+  const importedSources = new Map();
+  if (changedPaths.size > 0 && config.repoWikiLayout && manifest.pages.some((p) => p.id.startsWith('topic:'))) {
+    const catalog = await readTopicCatalog(project, outputDir, signal);
+    for (const topic of catalog.topics ?? []) importedSources.set(topic.id, topic.sourcePaths);
+  }
   for (const page of manifest.pages) {
     const rel = joinPosix(outputDir, page.file);
     let status = 'fresh';
@@ -1061,7 +1176,7 @@ export async function runStatus(queryCtx) {
         typeof outInfo.mtimeMs === 'number' &&
         st.mtimeMs === outInfo.mtimeMs &&
         typeof st.size === 'number' &&
-        st.size === outInfo.bytes;
+        st.size === outInfo.bytes && outInfo.sha256 === page.contentHash;
       if (trustedByStat) {
         hash = page.contentHash;
       } else if (readBudgetPages <= 0 || readBudgetBytes <= 0) {
@@ -1099,13 +1214,14 @@ export async function runStatus(queryCtx) {
     }
     if (known && (status === 'fresh' || status === 'model-disabled')) {
       if (snapshotUsable && page.kind !== 'artifact') {
-        const importedRepoWiki = config.repoWikiLayout === true && page.kind === 'narrative' && page.generatedBy === 'imported';
-        const sourceHit = (page.sources ?? []).some((s) => hitsChanged(s.path));
+        const importedRepoWiki = config.repoWikiLayout === true && page.id.startsWith('topic:');
+        const sourcePaths = importedSources.get(page.id) ?? (page.sources ?? []).map((s) => s.path);
+        const sourceHit = sourcePaths.some(hitsChanged);
         if (changedPaths.size > 0) {
           if (structuralChange) {
             if (!importedRepoWiki) {
               status = 'stale';
-            } else if (sourceHit || (page.sources ?? []).length === 0 || page.parentId == null) {
+            } else if (sourceHit || page.parentId == null) {
               status = 'stale';
             }
           } else if (page.kind === 'fact') {
@@ -1115,6 +1231,7 @@ export async function runStatus(queryCtx) {
           }
         }
       }
+      if (pendingPages.includes(page.id)) status = 'stale';
       if (status !== 'stale' && page.kind === 'narrative' && config.model !== '' && page.generatedBy === 'model' && page.model !== config.model) {
         status = 'stale';
       }
@@ -1136,20 +1253,23 @@ export async function runStatus(queryCtx) {
     });
   }
 
-  const stalePages = pages
+  const stalePages = [...new Set([...pendingPages, ...pages
     .filter((p) => p.status === 'stale' || p.status === 'missing-file' || p.status === 'user-modified' || p.status === 'unknown')
-    .map((p) => p.id);
+    .map((p) => p.id)])];
+  const incomplete = manifest.incompleteApply === true || snapshot?.incomplete === true;
+  if (incomplete) warnings.push('apply-incomplete');
+  if (gitUnknown) warnings.push('git-check-incomplete');
   let freshness;
   if (!snapshotUsable) {
     freshness = 'unknown';
-  } else if (budgetExceeded) {
-    freshness = 'unknown';
-    warnings.push('output-check-budget');
-  } else if (stalePages.length > 0) {
+  } else if (pendingPages.length || pages.some((p) => ['stale', 'missing-file', 'user-modified'].includes(p.status)) || incomplete || changedPaths.size > 0) {
     freshness = 'stale';
+  } else if (budgetExceeded || gitUnknown) {
+    freshness = 'unknown';
   } else {
     freshness = 'fresh';
   }
+  if (budgetExceeded) warnings.push('output-check-budget');
   return {
     schemaVersion: 1,
     outputDir,
@@ -1160,11 +1280,38 @@ export async function runStatus(queryCtx) {
     model: manifest.lastModel,
     modelDisabled: config.model === '',
     config: baseConfig,
+    pendingPages,
+    sourceChanges: changedPaths.size,
     stalePages,
     pages,
     warnings: [...new Set(warnings)],
     snapshotSavedAt: snapshot?.savedAt ?? null,
+    updateKey: hashContent(canonicalJson([treeEntries && sourceEntries(treeEntries), git.paths, gitHashes, baseConfig])),
   };
+}
+
+export async function runSource(queryCtx) {
+  const { outputDir } = resolveConfig(queryCtx.config);
+  const params = queryCtx.params ?? {};
+  const path = normalizeRelPath(params.path, '源码路径');
+  if (path.length > 1024 || /[<>:"|?*]/.test(path) || path.split('/').some((part) => /[ .]$/.test(part)) ||
+    !shouldTrackPath(path, outputDir) || isBinaryExtension(path)) {
+    throw new RepoWikiError('PATH_INVALID', '该路径不可用于源码预览');
+  }
+  const start = params.startLine ?? 1;
+  const end = params.endLine ?? start + 199;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
+    throw new RepoWikiError('SOURCE_RANGE_INVALID', '源码行号范围无效');
+  }
+  const result = await queryCtx.project.readText(path, { maxBytes: MAX_SOURCE_READ_BYTES, signal: queryCtx.signal });
+  const lines = String(result.text ?? '').split(/\r\n|\n|\r/);
+  if (start > lines.length) throw new RepoWikiError('SOURCE_RANGE_INVALID', '引用的行号超出当前文件范围');
+  const lastLine = Math.min(end, start + 199, lines.length);
+  const selected = lines.slice(start - 1, lastLine).map((line, i) => String(start + i) + '  ' + line);
+  let text = selected.join('\n');
+  const truncated = lastLine < Math.min(end, lines.length) || (params.endLine === undefined && lastLine < lines.length) || text.length > 32768;
+  if (text.length > 32768) text = text.slice(0, 32768);
+  return { path, text, startLine: start, truncated };
 }
 
 /**
@@ -1174,6 +1321,7 @@ export function createHandlers(services) {
   return {
     queries: {
       status: (queryCtx) => runStatus(queryCtx),
+      source: (queryCtx) => runSource(queryCtx),
     },
     jobs: {
       generate: (jobCtx) => runGenerate(jobCtx, services),

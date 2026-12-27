@@ -7,7 +7,7 @@
 import { posix } from 'node:path';
 import { assertSafePageFile, joinPosix, normalizeRelPath, REPOWIKI_META_FILE, safeTopicName } from './paths.mjs';
 import { shouldTrackPath } from './scan.mjs';
-import { canonicalJson, compareStrings, isRecord, sha256Canonical, sha256Hex } from './util.mjs';
+import { canonicalJson, compareStrings, isRecord, sha256Canonical } from './util.mjs';
 
 export const MAX_TOPICS = 100;
 export const REPOWIKI_ROOT = '.qoder/repowiki/zh';
@@ -170,11 +170,13 @@ export function expandTopicSources(topic, snapshot) {
   };
 }
 
-/** 目录依赖摘要源：以目录下文件路径清单作为 sha256，文件增删会改变摘要。 */
+/** 目录依赖摘要包含所有已扫描文件的路径与内容指纹。 */
 export function directorySourceRef(dir, snapshot) {
   const prefix = `${dir}/`;
-  const under = (snapshot?.files ?? []).map((f) => f.path).filter((p) => p.startsWith(prefix)).sort(compareStrings);
-  return { path: dir, sha256: sha256Hex(canonicalJson(under)), bytes: 0, skipped: 'dir' };
+  const under = (snapshot?.files ?? []).filter((f) => f.path.startsWith(prefix))
+    .sort((a, b) => compareStrings(a.path, b.path))
+    .map((f) => [f.path, f.sha256 ?? null, f.bytes ?? 0, f.skipped ?? null]);
+  return { path: dir, sha256: sha256Canonical(under), bytes: 0, skipped: 'dir' };
 }
 
 /** 由代码结构派生主题目录（当仓库没有可导入的 RepoWiki catalog 时使用）。 */
