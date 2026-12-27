@@ -489,6 +489,18 @@ test('repo-wiki 插件：默认 RepoWiki 布局下 status → generate 预览 �
 
   // 源码变化 → stale → 增量生成只更新受影响主题与元数据
   writeFileSync(join(project, 'src', 'index.ts'), 'export const value = 2;\nexport const extra = 3;\n');
+  writeFileSync(join(project, '.env'), 'TEST_SECRET=fixture\n');
+  const querySource = (params) => jsonReq('POST', '/api/plugins/repo-wiki/projects/query', {
+    hostId: 'local', projectPath: project, method: 'source', params,
+  });
+  const source = await querySource({ path: 'src/index.ts', startLine: 2, endLine: 2 });
+  assert.equal(source.status, 200, source.text);
+  assert.deepEqual(source.body.result, { path: 'src/index.ts', text: '2  export const extra = 3;', startLine: 2, truncated: false });
+  for (const path of ['.env', '../proj/src/index.ts', '.qoder/repowiki/zh/manifest.json']) {
+    const denied = await querySource({ path });
+    assert.ok(denied.status >= 400, denied.text);
+    assert.equal(denied.body.result, undefined);
+  }
   const stale = await queryStatus();
   assert.equal(stale.freshness, 'stale');
   assert.ok(stale.stalePages.includes('overview'));

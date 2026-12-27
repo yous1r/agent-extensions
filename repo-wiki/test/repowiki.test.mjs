@@ -600,6 +600,8 @@ test('目录依赖超出清单源条目上限时仍为尾部文件增量更新',
   assert.deepEqual(status.stalePages, ['topic:cat-root']);
   const next = await generatePreview({ fake, config, services: ms.services, jobId: 'job_dir_tail' });
   assert.equal(next.result.modelCallsActual, 1);
+  assert.ok(ms.requests[0].prompt.includes('### src/many/item-099.ts'));
+  assert.ok(ms.requests[0].prompt.includes('export const n = 2;'));
   assert.deepEqual(next.result.pages.filter((p) => p.kind === 'narrative' && p.action === 'update').map((p) => p.id), ['topic:cat-root']);
   await applyPreview({ fake, config, staged: next.staged, previewJobId: 'job_dir_tail' });
   assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
@@ -616,4 +618,78 @@ test('导入页在预览后被修改时保留文件并报告冲突', async () =>
   assert.ok(applied.result.conflicts.some((p) => p.reason === 'adoption-changed' && p.pageId === 'topic:cat-child'));
   assert.equal(fake.files.get(changed).text, '# 外部修改\n');
   assert.ok(!parseWikiManifest(fake, config).pages.some((p) => p.id === 'topic:cat-child'));
+});
+
+test('派生主题移动：写入或删除失败时保留旧页面和元数据，同一预览可以恢复', async () => {
+  const fake = createFakeProject(flowFiles());
+  const config = rwConfig();
+  const ms = makeServices({ complete: repoWikiModelResponse });
+  const baseline = await generatePreview({ fake, config, services: ms.services });
+  await applyPreview({ fake, config, staged: baseline.staged });
+  const metaPath = RW_DIR + '/' + REPOWIKI_META_FILE;
+  const oldMeta = fake.files.get(metaPath).text;
+  const oldPath = 'content/项目结构与模块.md';
+  const newPath = 'content/项目结构与模块/项目结构与模块.md';
+  const modelConfig = rwConfig({ model: 'provider/model' });
+  const next = await generatePreview({ fake, config: modelConfig, services: ms.services, jobId: 'job_move' });
+  assert.ok(next.staged[newPath]);
+  assert.ok(JSON.parse(next.staged['_preview.json']).deletions.some((d) => d.file === oldPath));
+  const apply = () => applyPreview({ fake, config: modelConfig, staged: next.staged, previewJobId: 'job_move' });
+
+  fake.failWrites.add(RW_DIR + '/' + newPath);
+  const noWrite = await apply();
+  assert.ok(noWrite.result.failedPages.some((p) => p.file === newPath));
+  assert.ok(fake.files.has(RW_DIR + '/' + oldPath));
+  assert.equal(fake.files.get(metaPath).text, oldMeta);
+  assert.equal(parseWikiManifest(fake, modelConfig).pages.find((p) => p.id === 'structure').file, oldPath);
+
+  fake.failWrites.clear();
+  const deleteFile = fake.project.deleteFile;
+  fake.project.deleteFile = (rel, opts) => {
+    if (rel === RW_DIR + '/' + oldPath) throw new Error('simulated delete failure');
+    return deleteFile(rel, opts);
+  };
+  const noDelete = await apply();
+  assert.ok(noDelete.result.failedDeletes.some((p) => p.file === oldPath));
+  assert.ok(fake.files.has(RW_DIR + '/' + newPath));
+  assert.equal(fake.files.get(metaPath).text, oldMeta);
+  assert.deepEqual(parseWikiManifest(fake, modelConfig).pages.filter((p) => p.id === 'structure').map((p) => p.file), [oldPath]);
+
+  fake.project.deleteFile = deleteFile;
+  const completed = await apply();
+  assert.ok(completed.result.alreadyApplied.some((p) => p.file === newPath));
+  assert.ok(completed.result.deleted.includes(oldPath));
+  assert.equal(completed.result.consumed, true);
+  assert.equal(parseWikiManifest(fake, modelConfig).pages.find((p) => p.id === 'structure').file, newPath);
+  assert.equal((await queryStatus({ fake, config: modelConfig })).freshness, 'fresh');
+  const off = await generatePreview({ fake, config, services: ms.services, jobId: 'job_move_off' });
+  assert.equal(off.result.summary.delete, 0);
+  assert.equal(off.result.pages.find((p) => p.id === 'structure').file, newPath);
+});
+
+test('导入目录损坏与扫描不完整时不会重写现有布局', async () => {
+  const { files } = importedFixture();
+  const fake = createFakeProject(files);
+  const config = rwConfig();
+  const services = makeServices().services;
+  const gen = await generatePreview({ fake, config, services });
+  await applyPreview({ fake, config, staged: gen.staged });
+  const tree = fake.project.tree;
+  fake.project.tree = async (opts) => ({ ...await tree(opts), truncated: true });
+  const truncated = await generatePreview({ fake, config, services, jobId: 'job_truncated' });
+  assert.equal(truncated.result.summary.delete, 0);
+  assert.deepEqual(Object.keys(truncated.staged), []);
+  assert.equal((await queryStatus({ fake, config })).freshness, 'unknown');
+  fake.project.tree = tree;
+  const readText = fake.project.readText;
+  fake.project.readText = async (path, opts) => {
+    if (path === 'src/index.ts') throw new Error('模拟瞬时读取错误');
+    return readText(path, opts);
+  };
+  const failedRead = await generatePreview({ fake, config, services, jobId: 'job_read_error' });
+  assert.ok(failedRead.result.warnings.includes('scan-read-error'));
+  assert.deepEqual(Object.keys(failedRead.staged), []);
+  fake.project.readText = readText;
+  fake.setFile(RW_DIR + '/' + REPOWIKI_META_FILE, '{');
+  await assert.rejects(generatePreview({ fake, config, services }), { code: 'REPOWIKI_CATALOG_INVALID' });
 });

@@ -10,6 +10,7 @@ import {
   validateOutputDir,
 } from './paths.mjs';
 import { clampInt, compareStrings, sha256Hex, utf8Bytes } from './util.mjs';
+import { extractFileImports } from './diagrams.mjs';
 
 export const SCAN_VERSION = 1;
 export const MAX_SCAN_DEPTH = 8;
@@ -269,6 +270,7 @@ export async function scanProject(project, opts = {}) {
   const files = [];
   const skipped = [];
   const texts = {};
+  const imports = {};
   let interestingCount = 0;
   const total = selectedFiles.length;
   for (let offset = 0; offset < selectedFiles.length; offset += 32) {
@@ -300,7 +302,8 @@ export async function scanProject(project, opts = {}) {
             interestingCount += 1;
             capturedText = text;
           }
-          return { entry: { path: rel, sha256, bytes, lang }, text: capturedText };
+          const fileImports = extractFileImports(rel, text);
+          return { entry: { path: rel, sha256, bytes, lang }, text: capturedText, imports: fileImports.length > 0 ? fileImports : undefined };
         } catch (err) {
           if (signal?.aborted) throw err;
           const code = err && typeof err === 'object' ? err.code : '';
@@ -319,6 +322,7 @@ export async function scanProject(project, opts = {}) {
       files.push(result.entry);
       if (result.skipped !== undefined) skipped.push(result.skipped);
       if (result.text !== undefined) texts[result.entry.path] = result.text;
+      if (result.imports !== undefined) imports[result.entry.path] = result.imports;
     }
     if (typeof opts.onProgress === 'function') {
       opts.onProgress({ phase: 'scanning', done: Math.min(total, offset + batch.length), total });
@@ -349,6 +353,7 @@ export async function scanProject(project, opts = {}) {
     files,
     skipped,
     texts,
+    imports,
     truncated,
     treeTruncated,
     stats: {

@@ -22,6 +22,7 @@ import {
   collectCandidateFiles,
   manifestDraftsEqual,
   recomputeRepoWikiMetadataPage,
+  selectExcerptPaths,
   summarizePlan,
 } from './plan.mjs';
 import {
@@ -183,11 +184,22 @@ export async function runGenerate(jobCtx, services) {
   }
   let structuralChange = false;
   let prevSnap = null;
+  const changedFiles = new Set();
   try {
     prevSnap = decodeSnapshotState(await project.state.get('scan-snapshot'), outputDir);
     if (config.repoWikiLayout && prevSnap !== null && !prevSnap.treeTruncated && !snapshot.truncated) {
-      const before = new Map(prevSnap.entries.map((e) => [e.path, e.type]));
-      structuralChange = before.size !== snapshot.entries.length || snapshot.entries.some((e) => before.get(e.path) !== e.type);
+      const before = new Map(prevSnap.entries.map((e) => [e.path, e]));
+      structuralChange = before.size !== snapshot.entries.length;
+      for (const e of snapshot.entries) {
+        const old = before.get(e.path);
+        if (old?.type !== e.type) structuralChange = true;
+        if (e.type === 'file' && (old?.type !== e.type || old.size !== (e.size ?? null) || old.mtimeMs !== (e.mtimeMs ?? null))) {
+          changedFiles.add(e.path);
+        }
+      }
+      for (const path of new Set([...git.paths, ...prevSnap.git.keys()])) {
+        if (scannedHashes.get(path) !== prevSnap.git.get(path)) changedFiles.add(path);
+      }
     }
   } catch (err) {
     if (isAbortError(err, signal)) throw err;
@@ -217,9 +229,11 @@ export async function runGenerate(jobCtx, services) {
     projectName,
   });
   if (snapshot.truncated || snapshot.treeTruncated) warnings.push('scan-truncated');
+  if (snapshot.skipped.some((f) => f.reason === 'read-error')) warnings.push('scan-read-error');
 
   // 叙述页生成（不重试，失败继续下一页；预算已在计划阶段分配）
   const narrativeToGenerate = plan.pages.filter((p) => p.kind === 'narrative' && p.needsGeneration);
+  const previousPages = new Map((plan.oldManifest?.pages ?? []).map((p) => [p.id, p]));
   const totalNarr = narrativeToGenerate.length;
   let doneNarr = 0;
   let usage = { calls: 0 };
@@ -228,7 +242,14 @@ export async function runGenerate(jobCtx, services) {
   for (const page of narrativeToGenerate) {
     if (signal?.aborted) throw new RepoWikiError('MODEL_ABORTED', '生成已取消');
     try {
-      const excerptResult = await loadExcerpts(project, page.excerptPaths, {
+      const previous = previousPages.get(page.id);
+      const previousHashes = new Map((previous?.sources ?? []).map((s) => [s.path, s.sha256]));
+      const changedDependencies = selectExcerptPaths((page.excerptCandidates ?? page.sourcePaths ?? []).filter((path) => {
+        const hash = scannedHashes.get(path);
+        return typeof hash === 'string' && (changedFiles.has(path) ||
+          (previousHashes.has(path) && previousHashes.get(path) !== hash));
+      }));
+      const excerptResult = await loadExcerpts(project, [...changedDependencies, ...page.excerptPaths], {
         maxFiles: 6,
         perFileBytes: Math.min(8192, config.maxInputBytesPerPage),
         totalBytes: config.maxInputBytesPerPage,

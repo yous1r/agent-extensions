@@ -4,7 +4,7 @@
 import { DEFAULT_OUTPUT_DIR, validateOutputDir } from './paths.mjs';
 import { clampInt } from './util.mjs';
 
-export const PLUGIN_VERSION = '0.2.0';
+export const PLUGIN_VERSION = '0.3.0';
 
 export const CONFIG_DEFAULTS = Object.freeze({
   model: '',

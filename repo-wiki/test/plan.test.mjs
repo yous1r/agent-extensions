@@ -4,6 +4,7 @@ import { resolveConfig } from '../lib/config.mjs';
 import { scanProject } from '../lib/scan.mjs';
 import { computeFactsDigest, extractFacts } from '../lib/facts.mjs';
 import {
+  PROMPT_VERSION,
   buildManifestDraft,
   buildPagePlan,
   collectCandidateFiles,
@@ -158,7 +159,7 @@ test('首次计划（模型启用 + 小预算）：页数上限与 deferred、�
   assert.equal(status, 'ok');
   assert.equal(manifest.pages.some((p) => p.id === 'architecture'), true);
   for (const d of deferred) assert.equal(manifest.pages.some((p) => p.id === d.id), false, `deferred excluded: ${d.id}`);
-  assert.equal(manifest.generator.promptVersion, 1);
+  assert.equal(manifest.generator.promptVersion, PROMPT_VERSION);
   assert.equal(manifest.pages.find((p) => p.id === 'architecture').model, 'provider/model');
   assert.equal(manifest.pages.find((p) => p.id === 'architecture').generatedBy, 'model');
 });

@@ -1,0 +1,11 @@
+{
+  "package": "mermaid",
+  "version": "11.17.2",
+  "license": "MIT",
+  "totalBytes": 3572661,
+  "chunks": [
+    "mermaid.part0.txt",
+    "mermaid.part1.txt",
+    "mermaid.part2.txt"
+  ]
+}

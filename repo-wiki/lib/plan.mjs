@@ -20,6 +20,7 @@ import {
   shortHash,
   slugify,
 } from './paths.mjs';
+import { PLUGIN_VERSION } from './config.mjs';
 import {
   FACT_PAGES_ORDER,
   FACT_TEMPLATE_VERSION,
@@ -81,7 +82,7 @@ function fullSourceRefs(snapshot, paths) {
   });
 }
 
-function selectExcerptPaths(paths, max = 6) {
+export function selectExcerptPaths(paths, max = 6) {
   const priority = (p) => (/^(src\/)?(index|main|entry|app|server)\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/i.test(p) || /(^|\/)(index|main)\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/i.test(p) ? 0 : 1);
   return [...new Set(paths)]
     .sort((a, b) => priority(a) - priority(b) || compareStrings(a, b))
@@ -312,6 +313,7 @@ function buildRepoWikiSpecs(opts) {
         factsDigest,
         model: null,
         templateVersion: NARRATIVE_TEMPLATE_VERSION,
+        excerptCandidates: expanded.filePaths,
         excerptPaths: selectExcerptPaths(expanded.filePaths, 6),
         markdown: null,
       };
@@ -709,6 +711,14 @@ function buildRepoWikiPlan(opts) {
   const oldManifest = manifestResult.status === 'ok' ? manifestResult.manifest : null;
   const manifestValid = oldManifest !== null;
   const scanComplete = !snapshot.truncated && !snapshot.treeTruncated && !snapshot.skipped?.some((f) => f.reason === 'read-error');
+  const modelEnabled = config.model !== '';
+  if (manifestValid && !scanComplete) {
+    return {
+      pages: [], deletions: [], summary: summarizePlan([], 0), outputDir: config.outputDir,
+      mode, modelEnabled, oldManifest, manifestValid, manifestStatus: manifestResult.status,
+      preserveUnplanned: true, repoWiki: { origin: catalogInfo?.source === 'imported' ? 'imported' : 'derived' },
+    };
+  }
   const outputs = opts.existingOutputs instanceof Map
     ? opts.existingOutputs
     : new Map(Object.entries(opts.existingOutputs ?? {}));
@@ -721,15 +731,11 @@ function buildRepoWikiPlan(opts) {
     const old = oldById.get(id);
     return old !== undefined && old.file === file ? old : null;
   };
-  const modelEnabled = config.model !== '';
   const specsInfo = buildRepoWikiSpecs({ snapshot, facts, factsDigest, config, catalogInfo, projectName, oldManifest });
   const origin = specsInfo.origin;
   const budget = { left: config.maxModelPagesPerRun };
   const topicPages = [];
-  // An incomplete scan cannot safely add, remove or move topics from an existing layout.
-  const preserveLayout = manifestValid && !scanComplete;
   for (const spec of specsInfo.specs) {
-    if (preserveLayout) continue;
     const existing = existingOf(spec.file);
     const old = oldFor(spec.id, spec.file);
     let decided;
@@ -766,13 +772,6 @@ function buildRepoWikiPlan(opts) {
 
   const metaExisting = existingOf(REPOWIKI_META_FILE);
   const metaOld = oldFor(METADATA_ID, REPOWIKI_META_FILE);
-  if (preserveLayout) {
-    return {
-      pages: [], deletions: [], summary: summarizePlan([], 0), outputDir: config.outputDir,
-      mode, modelEnabled, oldManifest, manifestValid, manifestStatus: manifestResult.status,
-      preserveUnplanned: true, repoWiki: { origin },
-    };
-  }
   const metadataPage = buildMetadataPage({
     projectName: projectName ?? facts.projectName,
     topicPages,
@@ -1134,7 +1133,7 @@ export function buildManifestDraft(plan, opts = {}) {
   const oldManifest = opts.oldManifest ?? plan.oldManifest ?? null;
   const oldById = new Map((oldManifest?.pages ?? []).map((p) => [p.id, p]));
   const nowIso = typeof opts.nowIso === 'string' ? opts.nowIso : new Date().toISOString();
-  const pluginVersion = typeof opts.pluginVersion === 'string' ? opts.pluginVersion : '0.2.0';
+  const pluginVersion = typeof opts.pluginVersion === 'string' ? opts.pluginVersion : PLUGIN_VERSION;
   const templateVersion = Number.isInteger(opts.templateVersion) ? opts.templateVersion : FACT_TEMPLATE_VERSION;
   const promptVersion = Number.isInteger(opts.promptVersion) ? opts.promptVersion : PROMPT_VERSION;
   const entries = [];

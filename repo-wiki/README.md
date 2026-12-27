@@ -4,7 +4,7 @@
 
 - **默认 RepoWiki 兼容布局**（`.qoder/repowiki/zh/`）：
   - 主题页面位于 `content/`：有子主题的父主题放在 `content/<父主题>/<父主题>.md`，子主题放入该目录（继续嵌套时递归建目录）；叶子主题直接放在父目录下 `content/<主题>.md`。主题名支持中文与全角符号，按安全文件名规则过滤。
-  - `meta/repowiki-metadata.json`：与 RepoWiki 导出一致的 `wiki_repo` / `wiki_catalogs` / `wiki_items` / `knowledge_relations` 结构；保留已有主题 id、描述、prompt、顺序与时间戳。
+  - `meta/repowiki-metadata.json` 使用 RepoWiki 的 `wiki_repo` / `wiki_catalogs` / `wiki_items` / `knowledge_relations` 结构。导入后保留主题 ID、描述、顺序和原始 prompt 字段，并在应用时更新相应页面的时间戳。导入的 prompt 不会执行。
   - 页面格式：一级标题 + `<cite>` 引用块（`file://` 源码链接）+ `## 目录` + 正文章节；叙述页在每个主要小节附 `**章节来源**`，引用格式为 `[path:起始-结束](file://path#L起始-L结束)`（源码摘录提供行号）。
 - **两种目录来源**：
   - **导入基线**：输出目录中已有外部 RepoWiki 生成的 `meta/repowiki-metadata.json` 与主题页时，首次生成会直接接管（`manifest.json` 记录 `generatedBy: "imported"`，不重写已有页面/元数据；仅暂存 manifest 基线，确认应用后建立增量跟踪）。
@@ -31,7 +31,7 @@
 | `model` | `""` | 叙述生成模型（`provider/model`，复用 `/api/models`）；留空 = 仅生成静态事实层/仅保留导入基线，不发起模型调用 |
 | `thinkingLevel` | `""` | 模型思考强度（联动模型，留空沿用模型默认） |
 | `outputDir` | `.qoder/repowiki/zh` | 知识文件输出目录（项目内安全相对路径；拒绝绝对路径、`..`、`.git`/`node_modules`/`.wb-data`、Windows 保留名与符号链接逃逸）。以 `repowiki/zh` 结尾使用 RepoWiki 布局；如 `docs/repo-wiki` 等其它路径沿用旧版平面布局 |
-| `autoUpdate` | `false` | 卡片可见时若发现过期、未生成或已有 RepoWiki 产出尚未建立基线，自动生成增量**暂存预览**（不自动应用；不弹确认；若配置模型会消耗模型用量）。同一状态不重复触发 |
+| `autoUpdate` | `false` | 卡片可见时每 30 秒检查一次，发现过期、未生成或待建立导入基线时自动准备增量预览。配置模型后会消耗模型用量，应用写入需确认 |
 | `maxModelPagesPerRun` | `24` | 单次生成最多模型调用次数（1..100）；超出的过期叙述页标记 `deferred` |
 | `pageTimeoutMs` | `90000` | 单页模型超时（10000..300000 ms）；超时失败不自动重试 |
 | `maxInputBytesPerPage` | `131072` | 单页输入上下文上限（16384..524288 字节） |
@@ -42,7 +42,7 @@
 
 - **顶部工具栏（纯 SVG 图标 + `title`/`aria-label`）**：刷新状态与预览、生成/增量更新、全量重建（确认）、取消当前作业。
 - **状态与过期提示**：未生成 / 最新 / N 页过期 / 判断不可用 / 待建立基线（检测到已有 RepoWiki 产出但尚无 manifest 基线）/ 状态查询失败；模型未配置时显示「仅静态事实层」。
-- **自动更新**：开启 `autoUpdate` 后，卡片可见时自动准备增量预览（条件：状态过期、未生成或 imported 基线待建立；无活动作业、无待应用预览）。自动更新不需要确认，但只写暂存区，应用写入仍需用户确认；同一状态不会循环重复触发。
+- 开启 `autoUpdate` 后，卡片可见时每 30 秒检查一次。有活动作业或待应用预览时会等待，避免覆盖已有预览。同一状态不会重复触发。自动生成只写暂存区，修改仓库前仍需确认「应用写入」。
 - **预览横幅**：`预览待应用：新增 · 更新 · 未变 · 跳过 · 失败 · 延后 · 将删除` 与图标按钮：
   - 应用写入（先确认将写入页数与覆盖/删除提示；仅 manifest 变更的基线接管预览也可应用）；
   - 覆盖手改页重新生成（存在 `skip-user-modified` 时可用，确认后以 `overwriteUserModified: true` 重新生成预览）；
@@ -51,7 +51,7 @@
   - 覆盖冲突页：再次确认后以 `overwritePageIds` 重新应用；
   - 重试应用：仅重试未完成部分（已处于目标内容的页识别为 `alreadyApplied`，不重复写）。
 - **左侧导航**：RepoWiki 布局按 catalog 的 `parentId`/`order` 形成缩进层级目录（`nav-depth-0..5`），元数据 artifact 不进入导航；旧版布局按固定页面顺序排序；搜索框过滤页面标题、页面路径与已加载正文/预览稿内容。
-- **正文预览**：安全渲染 Markdown（不使用 `innerHTML`，文本节点构建；链接允许 `http(s):`/`mailto:`、内部 `.md` 页与相对 `file://` 源码链接；外链 `noopener noreferrer`；内部链接卡片内切页；禁用 `javascript:`/`data:`/绝对 `file://` 等协议）；`<cite>` 块受控渲染为引用区块；行内代码中的源码路径与 `file://` 源码链接可点击展开片段（经 `/api/file?hostId=`，≤512 KiB）并复制路径。
+- 卡片支持 Markdown 表格、代码块、`<cite>` 引用区、站内页面链接和章节锚点。点击 `file://` 源码引用可以通过当前项目的 `source` 查询查看对应行号范围，并复制路径。Mermaid 围栏会作为代码块显示。
 - **当前版本 / 预览稿切换**：预览包含暂存页面时可在正文区切换「当前仓库版本 / 预览稿」。
 - **生命周期与隔离**：切换项目/宿主丢弃旧响应（序号校验）；面板隐藏（`usePanelVisible` 为 false）或浏览器标签页隐藏时停止作业轮询、内容加载与自动更新；卸载释放定时器与监听器；组件卸载后不写状态。
 - **生成确认**：配置模型时点击生成/增量/全量重建会先确认，展示模型、本轮最多页数与过期叙述页数；全量重建与覆盖手改页均单独确认。提交结果不明（网络错误/超时）时先 `GET jobs` 核对，不自动重发。
@@ -79,6 +79,7 @@
 - **页面条目**：`kind` 为 `fact` / `narrative`；元数据文件登记为 `kind: "artifact"`；`generatedBy` 为 `static` / `model` / `imported`；RepoWiki 页面还记录 `parentId`、`depth`、`order`。
 - **归属保护**：只覆盖/删除 `manifest.json` 登记且哈希匹配的受管文件；用户手改页/非受管同名文件默认跳过并标记（仅显式确认覆盖才替换）；交互式导入基线的已有 RepoWiki 页面首次被记录为 `imported`（不重写内容），此后若被用户手改同样受哈希保护；删除过期受管页要求哈希匹配。
 - **`manifest.json` 限制**：≤512 KiB；`sources` 每页最多 80 条关键依赖，完整依赖集合以 `sourceSetDigest` 概括；目录依赖登记为 `{ path: "dir", sha256: 目录内文件清单摘要, bytes: 0 }`，因此目录内新增/删除文件也会触发增量更新；不记录本机绝对路径/主机别名/用户信息。
+- `pendingPages` 保留缺少模型、超出模型调用预算或生成失败的待更新主题。应用预览时使用生成阶段采集的源码基线，预览之后发生的代码改动仍会在后续检查中被发现。
 - **宿主托管存储**（`<WB_ROOT>/plugin-jobs/repo-wiki/...`）：作业记录、暂存产物（页面 Markdown + 元数据 + `manifest.json` 草稿 + 内部 `_preview.json`）与项目状态 KV `scan-snapshot`（受控树快照 + 输出文件指纹，用于 status 快速判断与结构变化检测）。内部 `_preview.json` 以下划线开头，卡片不展示。
 
 ## 作业与查询接口
@@ -86,6 +87,7 @@
 插件通过宿主「插件项目作业桥」注册：
 
 - `queries.status`（`POST /api/plugins/repo-wiki/projects/query` `method: "status"`）：只读检查清单/快照/树/输出哈希/手改/缺失/模型状态/主题层级/目录依赖；manifest 缺失但检测到可导入 RepoWiki catalog 时返回 `generated: true, imported: true, manifestStatus: "missing", freshness: "unknown"` 与主题页列表；不调用模型、不写仓库；无快照/树截断/清单损坏返回 `freshness: "unknown"`，不误报最新。
+- `queries.source` 使用同一项目查询接口和 `method: "source"`。参数为 `{ path, startLine?, endLine? }`，返回最多 200 行带行号的源码片段。查询拒绝敏感路径、输出目录和项目外路径。
 - `jobs.generate`（`POST /api/plugins/repo-wiki/projects/jobs` `op: "generate"`，`params: { mode?: "incremental"|"full", overwriteUserModified?: boolean }`）：扫描→事实→读取/派生 catalog→主题页计划（含结构变化与目录依赖检测）→模型生成（预算/超时/取消/PII fail-closed；RepoWiki 格式包装 cite/目录）→重算元数据→暂存预览；不写项目文件。
 - `jobs.apply`（`op: "apply"`，`params: { previewJobId, overwritePageIds?: string[] }`）：校验预览元数据/清单草稿/暂存哈希防篡改（允许 `meta/repowiki-metadata.json` artifact）→预检当前目标哈希→逐页原子写（`scopeDir` 约束）→逐页 manifest 原子更新→删除受管旧页→保存 `scan-snapshot`→消费已应用暂存；不调用模型。
 - 作业互斥（同插件+项目同时仅 1 个活动作业）、`clientRequestId` 幂等、取消、60 分钟硬超时、暂存保留最近 3 份 7 天由宿主统一管理；详情见主仓库 `docs/HTTP-API.md`「插件项目查询 / 作业 / 暂存产物」章节。
@@ -94,7 +96,8 @@
 
 - 仅扫描当前项目根内文件，忽略 `.git`/`node_modules`/`dist`/`.wb-data` 等目录、输出目录本身（`.qoder/repowiki`、`docs/repo-wiki` 及配置的 `outputDir`）、二进制/锁文件/超大文件（>256 KiB 不读内容）；敏感文件（`.env*`、`*.pem`/`*.key`、`id_rsa*`、`*credential*`、`.npmrc`、`.git-credentials`、`.netrc`、`secrets/`、`.pii` 等）永不读取；导入 catalog 的 `kk_dependent_files` 同样按此规则过滤。
 - 模型调用只在配置模型且触发作业（用户确认或显式开启 `autoUpdate`）时发生；输入（system/prompt，含带行号源码摘录）与输出均经宿主 PII 扫描，扫描失败/能力缺失 fail-closed；不恢复占位符；结果不明的调用不自动重试。
-- 导入的 RepoWiki catalog 是主题结构基线：新代码文件若未被任何主题的依赖覆盖，结构变化会让顶层主题过期并在配置模型时重生成顶层主题；如需重排主题目录，可删除/替换 `meta/repowiki-metadata.json` 或改用派生目录后重新生成预览。
+- 导入的 RepoWiki 目录定义主题层级。主题依赖以外的文件新增或删除时，顶层主题会被标记为过期。已导入的目录文件丢失或损坏时，请恢复有效的 `meta/repowiki-metadata.json` 后继续更新。对已受管的 RepoWiki，扫描截断或源码读取出错时会保留原有布局。
+- 已有页面首次导入时保持字节一致。后续更新由配置的模型按同一格式生成，正文措辞可能与 Qoder 不同。单页模型上下文最多包含 6 个受字节预算限制的源码摘录，已识别的变更依赖优先。宿主 Git 接口未提供提交 ID 时，保留导入元数据里的 `last_commit_id`。
 - 不内嵌 Markdown 编辑与问答；手改页面走文件管理器/Git（或卡片「覆盖手改页重新生成」）；AI 解读可通过插件技能 `skills/repo-wiki/SKILL.md` 按需引用 `.qoder/repowiki/zh/content/`。
 - 不自动 `git add/commit/push`，不改 `.gitignore`；`maxPageBytes` 受 512 KiB 硬上限约束；`files.md`/源码文件索引页在预算不足时截断并标注。
 - 暂存预览中的应用元数据（`_preview.json`）与暂存列表会出现在作业 `staged` 详情中，但卡片不展示内部文件。
@@ -103,7 +106,7 @@
 
 ```bash
 cd D:/workbench-plugins/repo-wiki
-npm test           # 52 个纯逻辑/面板 VM 用例（无外部网络/无真实 WB_ROOT）
+npm test           # 逻辑、面板 VM 和真实 Qoder 导入样本回归，无外部网络
 npm run test:host  # 真实 Workbench daemon + 临时 WB_ROOT/临时项目 + 本机 host-core + fake 模型后端集成 E2E
 cd D:/workbench-plugins && npm run validate && npm run check && npm run check:host
 ```

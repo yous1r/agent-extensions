@@ -123,6 +123,16 @@ const PANEL_CSS = `
 .repo-wiki-confirm-title{font-weight:600;margin-bottom:6px}
 .repo-wiki-confirm-lines{margin:0 0 10px;padding-left:1.1em;color:var(--text,#e4e4e8)}
 .repo-wiki-confirm-actions{display:flex;justify-content:flex-end;gap:4px}
+.repo-wiki-diagram{border:1px solid var(--border,#3a3a3e);border-radius:var(--radius-sm,6px);margin:0.75em 0;background:var(--bg-elev,#1a1a1d);overflow:hidden}
+.repo-wiki-diagram-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-bottom:1px solid var(--border-soft,#2e2e32);background:var(--bg-panel-head,var(--bg-elev-2,#1f1f22));font-size:12px}
+.repo-wiki-diagram-label{display:inline-flex;align-items:center;gap:6px;color:var(--text-dim,#a0a0a8);font-weight:500;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.repo-wiki-diagram-zoom{font-size:11px;color:var(--text-faint,#8a8a94);font-family:var(--mono,ui-monospace,monospace)}
+.repo-wiki-diagram-viewport{overflow:auto;padding:12px;max-height:560px;background:var(--bg-code,#17171a)}
+.repo-wiki-diagram-canvas{display:inline-block;transform-origin:0 0;min-width:100%}
+.repo-wiki-diagram-canvas svg{display:block;max-width:none;height:auto;margin:0 auto}
+.repo-wiki-diagram-status{padding:18px 12px;text-align:center;color:var(--text-dim,#a0a0a8);font-size:12px}
+.repo-wiki-diagram-error{padding:6px 10px;border-bottom:1px solid var(--border-soft,#2e2e32);color:var(--warn,#e0b341);background:var(--warn-bg,#2a2517);font-size:12px}
+.repo-wiki-diagram pre.repo-wiki-code-block{margin:0;border:0;border-radius:0}
 .repo-wiki-narrow .repo-wiki-sidebar{width:170px}
 @media (max-width:640px){.repo-wiki-sidebar{width:150px;min-width:110px}.repo-wiki-article{padding:8px}}
 `;
@@ -343,6 +353,362 @@ function isTableSeparator(line) {
   return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
 }
 
+/* ---------------------------- 离线 Mermaid 图表渲染 ---------------------------- */
+
+const MERMAID_ASSET_BASE = `/api/plugin-assets/${PLUGIN_ID}/assets`;
+const MERMAID_MAX_SOURCE_CHARS = 65536;
+const ALLOWED_SVG_TAGS = new Set([
+  'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon',
+  'text', 'tspan', 'defs', 'marker', 'style', 'title', 'desc',
+  'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask', 'pattern', 'use',
+]);
+const ALLOWED_SVG_ATTR_RE = /^(?:id|class|style|viewbox|width|height|x|y|x1|y1|x2|y2|cx|cy|r|rx|ry|d|points|fill|fill-opacity|fill-rule|stroke|stroke-width|stroke-dasharray|stroke-dashoffset|stroke-linecap|stroke-linejoin|stroke-opacity|opacity|transform|font-family|font-size|font-weight|font-style|text-anchor|dominant-baseline|alignment-baseline|dx|dy|marker-start|marker-mid|marker-end|markerwidth|markerheight|markerunits|refx|refy|orient|preserveaspectratio|clip-path|mask|offset|stop-color|stop-opacity|gradientunits|gradienttransform|spreadmethod|xmlns|xmlns:xlink|role|aria-label|aria-roledescription|aria-hidden|data-[a-z0-9_-]+)$/i;
+
+let mermaidRuntimePromise = null;
+let mermaidRenderSeq = 0;
+
+function classifyMermaidType(code) {
+  const lines = String(code ?? '').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('%%')) continue;
+    if (/^(?:flowchart|graph)\b/i.test(line)) return '架构 / 流程图';
+    if (/^sequenceDiagram\b/i.test(line)) return '时序图';
+    if (/^classDiagram\b/i.test(line)) return '类图';
+    if (/^stateDiagram\b/i.test(line)) return '状态图';
+    if (/^erDiagram\b/i.test(line)) return 'ER 图';
+    if (/^mindmap\b/i.test(line)) return '思维导图';
+    if (/^gantt\b/i.test(line)) return '甘特图';
+    if (/^pie\b/i.test(line)) return '占比图';
+    if (/^gitGraph\b/i.test(line)) return 'Git 分支图';
+    if (/^C4/i.test(line)) return 'C4 架构图';
+    if (/^architecture-beta\b/i.test(line)) return '架构图';
+    break;
+  }
+  return 'Mermaid 图表';
+}
+
+function detectMermaidTheme() {
+  try {
+    if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+      const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg-elev-2').trim()
+        || getComputedStyle(document.body).backgroundColor
+        || '';
+      const rgb = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(bg);
+      if (rgb) {
+        const lum = (Number(rgb[1]) * 299 + Number(rgb[2]) * 587 + Number(rgb[3]) * 114) / 1000;
+        if (lum >= 140) return 'default';
+      }
+      const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(bg);
+      if (hex) {
+        const hval = hex[1].length === 3
+          ? hex[1].split('').map((c) => c + c).join('')
+          : hex[1];
+        const r = parseInt(hval.slice(0, 2), 16);
+        const g = parseInt(hval.slice(2, 4), 16);
+        const b = parseInt(hval.slice(4, 6), 16);
+        if ((r * 299 + g * 587 + b * 114) / 1000 >= 140) return 'default';
+      }
+    }
+  } catch {
+    // 主题探测失败默认暗色
+  }
+  return 'dark';
+}
+
+function configureMermaid(api) {
+  if (!api || typeof api.initialize !== 'function') return;
+  const theme = detectMermaidTheme();
+  api.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme,
+    flowchart: { useMaxWidth: false, htmlLabels: false },
+    sequence: { useMaxWidth: false },
+    themeVariables: theme === 'dark'
+      ? {
+          background: 'transparent',
+          primaryColor: '#263244',
+          primaryTextColor: '#eef2f8',
+          primaryBorderColor: '#5a7da8',
+          lineColor: '#8aa4c8',
+          secondaryColor: '#1e2633',
+          tertiaryColor: '#1a1f28',
+        }
+      : { background: 'transparent' },
+  });
+}
+
+async function loadMermaidRuntime() {
+  if (TEST_HOOK && TEST_HOOK.mermaid) {
+    configureMermaid(TEST_HOOK.mermaid);
+    return TEST_HOOK.mermaid;
+  }
+  if (typeof globalThis !== 'undefined' && globalThis.mermaid && typeof globalThis.mermaid.render === 'function') {
+    configureMermaid(globalThis.mermaid);
+    return globalThis.mermaid;
+  }
+  if (mermaidRuntimePromise) return mermaidRuntimePromise;
+  mermaidRuntimePromise = (async () => {
+    if (typeof wb.apiBlob !== 'function') {
+      throw new Error('当前宿主不支持离线加载 Mermaid 资产');
+    }
+    const manifestBlob = await wb.apiBlob(`${MERMAID_ASSET_BASE}/mermaid.manifest.json`);
+    const manifestText = await manifestBlob.text();
+    const manifest = JSON.parse(manifestText);
+    const chunks = Array.isArray(manifest?.chunks) ? manifest.chunks : [];
+    if (chunks.length === 0) throw new Error('Mermaid 离线资产清单为空');
+    const blobs = await Promise.all(
+      chunks.map((name) => {
+        if (typeof name !== 'string' || !/^[a-zA-Z0-9._-]+$/.test(name)) {
+          throw new Error(`非法 Mermaid 资产名：${String(name)}`);
+        }
+        return wb.apiBlob(`${MERMAID_ASSET_BASE}/${encodeURIComponent(name)}`);
+      }),
+    );
+    const scriptBlob = new Blob(blobs, { type: 'text/javascript; charset=utf-8' });
+    const blobUrl = URL.createObjectURL(scriptBlob);
+    try {
+      await new Promise((resolve, reject) => {
+        if (typeof document === 'undefined' || !document.head) {
+          reject(new Error('无可用 DOM 环境加载 Mermaid'));
+          return;
+        }
+        const script = document.createElement('script');
+        script.type = 'text/javascript';
+        script.src = blobUrl;
+        script.onload = () => {
+          script.remove();
+          resolve();
+        };
+        script.onerror = () => {
+          script.remove();
+          reject(new Error('Mermaid 离线脚本执行失败'));
+        };
+        document.head.appendChild(script);
+      });
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+    const api = globalThis.mermaid;
+    if (!api || typeof api.render !== 'function') {
+      throw new Error('Mermaid 运行时初始化失败');
+    }
+    configureMermaid(api);
+    return api;
+  })();
+  try {
+    return await mermaidRuntimePromise;
+  } catch (err) {
+    mermaidRuntimePromise = null;
+    throw err;
+  }
+}
+
+function sanitizeSvgCss(cssText) {
+  return String(cssText ?? '')
+    .replace(/@import\b[^;]*;?/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/url\s*\(\s*['"]?\s*(?:https?:|javascript:|data:)[^)]*\)/gi, '');
+}
+
+/** 零 innerHTML 安全解析与白名单克隆 SVG 节点，拒绝 script/foreignObject/事件属性/外链。 */
+function sanitizeSvgMarkup(svgText, doc) {
+  const targetDoc = doc || (typeof document !== 'undefined' ? document : null);
+  const ParserCtor = typeof DOMParser !== 'undefined' ? DOMParser : null;
+  if (!targetDoc || !ParserCtor || typeof targetDoc.createElementNS !== 'function') {
+    return null;
+  }
+  const parsed = new ParserCtor().parseFromString(String(svgText ?? ''), 'image/svg+xml');
+  const root = parsed?.documentElement;
+  if (!root || String(root.nodeName).toLowerCase() !== 'svg') return null;
+  if (parsed.querySelector && parsed.querySelector('parsererror')) return null;
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const cloneSafe = (node) => {
+    if (node.nodeType === 3) {
+      return targetDoc.createTextNode(node.nodeValue || '');
+    }
+    if (node.nodeType !== 1) return null;
+    const tag = String(node.localName || node.nodeName).toLowerCase();
+    if (!ALLOWED_SVG_TAGS.has(tag)) return null;
+    const el = targetDoc.createElementNS(SVG_NS, node.localName || tag);
+    if (node.attributes) {
+      for (const attr of Array.from(node.attributes)) {
+        const name = String(attr.name || '');
+        const lower = name.toLowerCase();
+        if (lower.startsWith('on')) continue;
+        const val = String(attr.value || '');
+        if (lower === 'href' || lower === 'xlink:href') {
+          if (/^#[A-Za-z0-9_.:-]+$/.test(val.trim())) {
+            el.setAttribute(name, val.trim());
+          }
+          continue;
+        }
+        if (!ALLOWED_SVG_ATTR_RE.test(lower)) continue;
+        if (lower === 'style') {
+          el.setAttribute('style', sanitizeSvgCss(val));
+          continue;
+        }
+        if (/javascript:/i.test(val)) continue;
+        el.setAttribute(name, val);
+      }
+    }
+    if (tag === 'style') {
+      el.textContent = sanitizeSvgCss(node.textContent || '');
+      return el;
+    }
+    for (const child of Array.from(node.childNodes || [])) {
+      const safeChild = cloneSafe(child);
+      if (safeChild) el.appendChild(safeChild);
+    }
+    return el;
+  };
+  return cloneSafe(root);
+}
+
+function renderMermaidBlock(code, opts = {}) {
+  const hh = opts.h ?? h;
+  const source = String(code ?? '').trim();
+  const label = classifyMermaidType(source);
+  const [svgNode, setSvgNode] = createSignal(null);
+  const [svgFallbackText, setSvgFallbackText] = createSignal('');
+  const [renderError, setRenderError] = createSignal('');
+  const [loading, setLoading] = createSignal(true);
+  const [showSource, setShowSource] = createSignal(false);
+  const [zoom, setZoom] = createSignal(1);
+
+  const clampZoom = (v) => Math.max(0.5, Math.min(2.5, Math.round(v * 100) / 100));
+
+  onSettled(() => {
+    let cancelled = false;
+    if (source === '') {
+      setLoading(false);
+      setRenderError('Mermaid 图表内容为空');
+      return () => { cancelled = true; };
+    }
+    if (source.length > MERMAID_MAX_SOURCE_CHARS) {
+      setLoading(false);
+      setRenderError('图表源码超过单图渲染上限，已切换源码视图');
+      return () => { cancelled = true; };
+    }
+    (async () => {
+      try {
+        const api = await loadMermaidRuntime();
+        if (cancelled) return;
+        configureMermaid(api);
+        mermaidRenderSeq += 1;
+        const renderId = `repo-wiki-mmd-${mermaidRenderSeq}`;
+        const res = await api.render(renderId, source);
+        if (cancelled) return;
+        const svgText = typeof res === 'string' ? res : (typeof res?.svg === 'string' ? res.svg : '');
+        if (!svgText) throw new Error('Mermaid 未返回 SVG 内容');
+        const safeNode = sanitizeSvgMarkup(svgText);
+        if (safeNode) {
+          setSvgNode(safeNode);
+        } else if (typeof DOMParser === 'undefined') {
+          // 无 DOMParser 的纯测试环境保留状态标记
+          setSvgFallbackText(svgText);
+        } else {
+          throw new Error('SVG 安全净化失败');
+        }
+        setRenderError('');
+        setLoading(false);
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setRenderError(msg.slice(0, 160) || '渲染失败');
+        setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  });
+
+  return hh(
+    'div',
+    { class: 'repo-wiki-diagram', 'data-mermaid-block': 'true' },
+    hh(
+      'div',
+      { class: 'repo-wiki-diagram-head' },
+      hh(
+        'span',
+        { class: 'repo-wiki-diagram-label' },
+        label,
+        hh('span', { class: 'repo-wiki-diagram-zoom' }, () => `${Math.round(zoom() * 100)}%`),
+      ),
+      hh(
+        'span',
+        { class: 'repo-wiki-actions' },
+        iconButton({
+          icon: 'zoomOut',
+          title: '缩小图表',
+          label: '缩小图表',
+          onClick: () => setZoom((z) => clampZoom(z - 0.2)),
+        }),
+        iconButton({
+          icon: 'zoomIn',
+          title: '放大图表',
+          label: '放大图表',
+          onClick: () => setZoom((z) => clampZoom(z + 0.2)),
+        }),
+        iconButton({
+          icon: 'resetZoom',
+          title: '重置缩放为 100%',
+          label: '重置缩放',
+          onClick: () => setZoom(1),
+        }),
+        iconButton({
+          icon: 'code',
+          title: '切换 Mermaid 源码 / 图表视图',
+          label: '切换源码视图',
+          active: false,
+          onClick: () => setShowSource((v) => !v),
+        }),
+        iconButton({
+          icon: 'copy',
+          title: '复制 Mermaid 源码',
+          label: '复制图表源码',
+          onClick: () => opts.onCopy?.(source),
+        }),
+      ),
+    ),
+    () => {
+      if (showSource()) {
+        return hh('pre', { class: 'repo-wiki-code-block', 'data-lang': 'mermaid' }, hh('code', {}, source));
+      }
+      if (loading()) {
+        return hh('div', { class: 'repo-wiki-diagram-status' }, '正在渲染架构图…');
+      }
+      if (renderError()) {
+        return hh(
+          'div',
+          { class: 'repo-wiki-diagram-fallback' },
+          hh('div', { class: 'repo-wiki-diagram-error', role: 'status' }, `图表渲染失败（已降级显示源码）：${renderError()}`),
+          hh('pre', { class: 'repo-wiki-code-block', 'data-lang': 'mermaid' }, hh('code', {}, source)),
+        );
+      }
+      const node = svgNode();
+      const scale = zoom();
+      if (node) {
+        return hh(
+          'div',
+          { class: 'repo-wiki-diagram-viewport' },
+          hh(
+            'div',
+            { class: 'repo-wiki-diagram-canvas', style: `transform: scale(${scale}); width: ${Math.round(100 / Math.min(scale, 1))}%` },
+            node,
+          ),
+        );
+      }
+      return hh(
+        'div',
+        { class: 'repo-wiki-diagram-viewport', 'data-mermaid-rendered': 'true' },
+        hh('div', { class: 'repo-wiki-diagram-status' }, svgFallbackText() ? '图表已渲染' : '暂无图形'),
+      );
+    },
+  );
+}
+
 function renderMarkdownSafe(markdown, opts = {}) {
   const hh = opts.h ?? h;
   const inlineOpts = {
@@ -405,10 +771,14 @@ function renderMarkdownSafe(markdown, opts = {}) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      nodes.push(
-        hh('pre', { class: 'repo-wiki-code-block', ...(lang ? { 'data-lang': lang } : {}) },
-          hh('code', {}, codeLines.join('\n'))),
-      );
+      if (lang.toLowerCase() === 'mermaid' && opts.renderMermaid === true) {
+        nodes.push(renderMermaidBlock(codeLines.join('\n'), { h: hh, onCopy: opts.onCopy }));
+      } else {
+        nodes.push(
+          hh('pre', { class: 'repo-wiki-code-block', ...(lang ? { 'data-lang': lang } : {}) },
+            hh('code', {}, codeLines.join('\n'))),
+        );
+      }
       continue;
     }
     // 标题
@@ -811,18 +1181,19 @@ function createPanelController(props, panelVisibleAccessor) {
 
   async function refreshJobs(gen, ctx) {
     const seq = ++jobsSeq;
+    jobsSynced = false;
     try {
       const res = await wb.api(`${API_BASE}/jobs?${packProjectQuery(ctx, { limit: 20 })}`);
       if (disposed || gen !== contextGen || seq !== jobsSeq) return;
       const list = Array.isArray(res?.jobs) ? res.jobs : [];
       setJobs(list);
-      jobsSynced = true;
       const active = list.find((j) => j && (j.status === 'queued' || j.status === 'running'));
       if (active) {
         setActiveJobId(active.jobId);
       }
       const latestPreview = lastPreviewFromJobs(list);
       if (latestPreview === null) {
+        jobsSynced = true;
         // 预览可能已消费/丢弃/清理：仅在当前预览 job 不在列表或 stagedAvailable=false 时清空
         const current = previewJob();
         if (current !== null) {
@@ -837,8 +1208,9 @@ function createPanelController(props, panelVisibleAccessor) {
         if (disposed || gen !== contextGen || seq !== jobsSeq) return;
         if (detail && detail.staged && detail.staged.available) setPreviewJob(detail);
         else setPreviewJob(null);
+        jobsSynced = true;
       } catch {
-        // 详情获取失败保留旧预览状态
+        // 列表已有暂存预览，详情加载失败时仍阻止自动提交新作业。
       }
       void maybeAutoUpdate(gen, ctx);
     } catch (err) {
@@ -865,7 +1237,7 @@ function createPanelController(props, panelVisibleAccessor) {
     for (const page of statusPages) {
       if (!page || !page.id || page.kind === 'artifact' || page.file === 'meta/repowiki-metadata.json') continue;
       const prev = previewResultPages.get(page.id);
-      const previewAvailable = stagedFiles.has(page.file) && prev && (prev.action === 'create' || prev.action === 'update');
+      const previewAvailable = prev && stagedFiles.has(prev.file) && (prev.action === 'create' || prev.action === 'update');
       map.set(page.id, {
         id: page.id,
         file: page.file,
@@ -881,6 +1253,7 @@ function createPanelController(props, panelVisibleAccessor) {
         depth: Number.isInteger(page.depth) ? page.depth : (Number.isInteger(prev?.depth) ? prev.depth : 0),
         order: Number.isInteger(page.order) ? page.order : (Number.isInteger(prev?.order) ? prev.order : null),
         previewAvailable: Boolean(previewAvailable),
+        previewFile: previewAvailable ? prev.file : null,
         previewAction: prev?.action,
         isPreviewOnly: false,
       });
@@ -919,8 +1292,9 @@ function createPanelController(props, panelVisibleAccessor) {
     return all.filter((page) => {
       if (`${page.title} ${page.id} ${page.file}`.toLowerCase().includes(q)) return true;
       if (typeof contentCache[page.file] === 'string' && contentCache[page.file].toLowerCase().includes(q)) return true;
-      if (preview && typeof previewCache[`${preview.jobId}:${page.file}`] === 'string') {
-        if (previewCache[`${preview.jobId}:${page.file}`].toLowerCase().includes(q)) return true;
+      const previewKey = preview && `${preview.jobId}:${page.previewFile ?? page.file}`;
+      if (previewKey && typeof previewCache[previewKey] === 'string') {
+        if (previewCache[previewKey].toLowerCase().includes(q)) return true;
       }
       return false;
     });
@@ -970,7 +1344,7 @@ function createPanelController(props, panelVisibleAccessor) {
         hostId: ctx.hostId,
         projectPath: ctx.projectPath,
         pageId: page?.id ?? null,
-        file: page?.file ?? null,
+        file: (mode === 'preview' ? page?.previewFile ?? page?.file : page?.file) ?? null,
         path: page?.path ?? null,
         mode,
         previewJobId: preview?.jobId ?? null,
@@ -1196,7 +1570,12 @@ function createPanelController(props, panelVisibleAccessor) {
       } else {
         setJobError('');
         const modelDisabledCount = Number(summary.modelDisabled ?? 0);
-        if (modelDisabledCount > 0) {
+        const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+        if (warnings.includes('scan-truncated') || warnings.includes('scan-read-error')) {
+          showToast('源码扫描未完成，本轮未生成更新预览');
+        } else if (Number(summary.skipUserModified ?? 0) > 0) {
+          showToast('已保留手改页面，本轮未生成更新预览');
+        } else if (modelDisabledCount > 0) {
           showToast(`${modelDisabledCount} 个过期主题需配置叙述生成模型后才能更新，已保留旧页`);
         } else {
           showToast('已是最新，无需应用');
@@ -1704,6 +2083,10 @@ const ICONS = {
   copy: 'M5.5 5.5h7v7h-7zM3.5 10.5h-1v-7h7v1',
   search: 'M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7L14 14',
   info: 'M8 1.8A6.2 6.2 0 1 0 8 14.2A6.2 6.2 0 0 0 8 1.8zM8 7.2v3.6M8 5.2v.2',
+  zoomIn: 'M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7L14 14M7 4.8v4.4M4.8 7h4.4',
+  zoomOut: 'M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7L14 14M4.8 7h4.4',
+  resetZoom: 'M3 6V3h3M13 6V3h-3M3 10v3h3M13 10v3h-3',
+  code: 'M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5M9 3.5l-2 9',
 };
 
 function iconSvg(name) {
@@ -2125,6 +2508,8 @@ function renderMainPane(c) {
       { class: 'repo-wiki-article' },
       renderMarkdownSafe(content.text, {
         h,
+        renderMermaid: true,
+        onCopy: (text) => c.copyToClipboard(text),
         onWikiLink: (file) => c.onWikiLink(file),
         onSourceRef: (rel, range) => c.openSourceRef(rel, range),
       }),
@@ -2230,4 +2615,8 @@ if (TEST_HOOK) {
   TEST_HOOK.createPanelController = createPanelController;
   TEST_HOOK.RepoWikiPanel = RepoWikiPanel;
   TEST_HOOK.DEFAULT_CONFIG_UI = DEFAULT_CONFIG_UI;
+  TEST_HOOK.classifyMermaidType = classifyMermaidType;
+  TEST_HOOK.sanitizeSvgMarkup = sanitizeSvgMarkup;
+  TEST_HOOK.renderMermaidBlock = renderMermaidBlock;
+  TEST_HOOK.loadMermaidRuntime = loadMermaidRuntime;
 }

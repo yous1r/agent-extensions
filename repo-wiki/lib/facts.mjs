@@ -3,6 +3,7 @@
  * 所有数组显式排序、模板不包含时间戳/随机数，保证同输入同输出。
  */
 import { computeFileSetDigest, computeSourceSetDigest } from './manifest.mjs';
+import { buildModuleGraph, renderArchitectureMermaid } from './diagrams.mjs';
 import { MAX_MODULE_PAGES, MAX_FLOW_PAGES, joinPosix } from './paths.mjs';
 import {
   canonicalJson,
@@ -14,7 +15,7 @@ import {
   truncateUtf8,
 } from './util.mjs';
 
-export const FACT_TEMPLATE_VERSION = 1;
+export const FACT_TEMPLATE_VERSION = 2;
 export const FACT_PAGES_ORDER = ['index', 'overview', 'tech-stack', 'structure', 'onboarding', 'files'];
 export const MAX_FACTS_DEPENDENCIES = 200;
 
@@ -423,6 +424,7 @@ export function extractFacts(snapshot, opts = {}) {
     truncated: snapshot?.truncated === true,
     unparsed,
   };
+  facts.moduleGraph = buildModuleGraph(snapshot, facts);
   return facts;
 }
 
@@ -488,6 +490,19 @@ function renderOverview(facts) {
   lines.push(`- 语言数：${formatNumber(facts.totals.languages)}`);
   lines.push(`- 顶层目录数：${formatNumber(facts.totals.directories)}`);
   if (facts.truncated) lines.push('- 说明：扫描达到文件/条目预算上限，结果已截断。');
+  lines.push('');
+  lines.push('## 架构与模块依赖图');
+  lines.push('');
+  const archMermaid = renderArchitectureMermaid(facts.moduleGraph, facts);
+  lines.push('```mermaid');
+  lines.push(archMermaid);
+  lines.push('```');
+  if (facts.moduleGraph?.edges?.length > 0) {
+    const truncNote = facts.moduleGraph.truncated ? '（已按依赖权重裁剪核心模块）' : '';
+    lines.push(`\n> 由静态源码导入与路径依赖解析生成，共 ${facts.moduleGraph.nodes.length} 个模块、${facts.moduleGraph.edges.length} 条跨模块依赖${truncNote}。`);
+  } else {
+    lines.push('\n> 未检测到跨模块相对导入，已按顶层目录与入口线索生成结构拓扑图。');
+  }
   lines.push('');
   lines.push('## 语言分布');
   lines.push('');
@@ -613,6 +628,19 @@ function renderStructure(facts) {
     lines.push(renderTable(
       ['目录', '文件数', '字节数', '主要语言'],
       facts.directories.map((d) => [codeSpan(d.path), formatNumber(d.files), formatNumber(d.bytes), d.primaryLang]),
+    ));
+  }
+  lines.push('');
+  lines.push('## 模块依赖拓扑');
+  lines.push('');
+  lines.push('```mermaid');
+  lines.push(renderArchitectureMermaid(facts.moduleGraph, facts));
+  lines.push('```');
+  if (facts.moduleGraph?.edges?.length > 0) {
+    lines.push('');
+    lines.push(renderTable(
+      ['来源模块', '依赖模块', '引用数'],
+      facts.moduleGraph.edges.slice(0, 30).map((e) => [codeSpan(e.from), codeSpan(e.to), formatNumber(e.weight)]),
     ));
   }
   lines.push('');

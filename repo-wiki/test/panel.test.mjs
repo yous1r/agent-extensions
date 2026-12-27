@@ -1195,3 +1195,176 @@ test('控制器：autoUpdate 开启时发现过期/待建立基线自动准备�
   assert.equal(gens2.length, 0);
   harness2.unmount();
 });
+
+test('控制器：定期检测源码变化，失败或已有预览时不重复生成，隐藏时停止检测', async () => {
+  const harness = mountPanelHarness({ apiOverrides: { jobDetail: (_, id) => {
+    if (id === 'job_external') throw new Error('暂时无法读取已有预览');
+  } } });
+  const configureStatus = (freshness, updateKey) => harness.setStatus('D:/proj-a', {
+    generated: true, manifestStatus: 'ok', freshness, updateKey, stalePages: ['overview'], pages: [],
+  });
+  const posts = () => harness.calls.filter((x) => x.method === 'POST' && x.path === '/api/plugins/repo-wiki/projects/jobs');
+  const tick = async () => { harness.flushIntervals(); await settle(); await settle(); };
+  harness.setConfig({ autoUpdate: true });
+  configureStatus('fresh', 'initial');
+  const c = harness.createController();
+  await settle();
+  assert.deepEqual([...harness.intervals.values()].map((timer) => timer.ms), [30000]);
+  assert.equal(posts().length, 0);
+
+  configureStatus('stale', 'edit-1');
+  await tick();
+  assert.equal(posts().length, 1);
+  assert.equal(JSON.parse(posts()[0].init.body).op, 'generate');
+  harness.setJobStatus(c.activeJobId(), { status: 'failed', error: { message: '模型失败' } });
+  await tick();
+  await tick();
+  assert.equal(posts().length, 1);
+
+  configureStatus('stale', 'edit-2');
+  harness.addJob({ jobId: 'job_external', op: 'generate', status: 'succeeded', stagedAvailable: true });
+  await tick();
+  assert.equal(posts().length, 1);
+  harness.setJobStatus('job_external', { staged: null });
+  await tick();
+  assert.equal(posts().length, 2);
+
+  harness.setPanelVisible(false);
+  await settle();
+  assert.equal(harness.intervals.size, 0);
+  const oldCalls = harness.calls.length;
+  await tick();
+  assert.equal(harness.calls.length, oldCalls);
+  harness.unmount();
+});
+
+test('控制器：同一主题移动后可分别查看旧位置正文和新位置暂存稿', async () => {
+  const harness = mountPanelHarness();
+  const oldFile = 'content/项目结构与模块.md';
+  const newFile = 'content/项目结构与模块/项目结构与模块.md';
+  harness.setStatus('D:/proj-a', { generated: true, freshness: 'stale', pages: [
+    { id: 'structure', title: '项目结构与模块', file: oldFile, path: 'D:/proj-a/' + oldFile },
+  ] });
+  harness.addJob({ jobId: 'job_move', op: 'generate', status: 'succeeded', stagedAvailable: true,
+    result: { pages: [{ id: 'structure', file: newFile, action: 'create' }] },
+    staged: { available: true, files: [{ path: newFile }] },
+  });
+  const c = harness.createController();
+  await settle();
+  assert.equal(c.selectedNavEntry().file, oldFile);
+  assert.equal(c.selectedNavEntry().previewAvailable, true);
+  c.setViewModeSafe('preview');
+  await settle();
+  assert.equal(c.previewContent()?.file, newFile);
+  c.setViewModeSafe('current');
+  await settle();
+  assert.equal(c.currentContent()?.file, oldFile);
+  harness.unmount();
+});
+
+test('控制器：源码扫描未完成时提示保留现有 Wiki', async () => {
+  const harness = mountPanelHarness();
+  const c = harness.createController();
+  await settle();
+  c.requestGenerate('incremental');
+  await settle();
+  assert.ok(c.activeJobId());
+  harness.setJobStatus(c.activeJobId(), { status: 'succeeded', result: { warnings: ['scan-read-error'] } });
+  harness.flushIntervals();
+  await settle();
+  assert.equal(c.previewJob(), null);
+  assert.match(c.toast(), /源码扫描未完成/);
+  harness.unmount();
+});
+
+test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/复制按钮（纯 SVG 图标）与错误优雅降级', async () => {
+  const harness = mountPanelHarness();
+  const { hook } = harness;
+  assert.equal(hook.classifyMermaidType('flowchart TB\nA-->B'), '架构 / 流程图');
+  assert.equal(hook.classifyMermaidType('sequenceDiagram\nA->>B: hi'), '时序图');
+  assert.equal(hook.classifyMermaidType('classDiagram\nclass A'), '类图');
+  assert.equal(hook.classifyMermaidType('stateDiagram-v2\n[*] --> A'), '状态图');
+
+  const reactiveH = (tag, props = {}, ...children) => ({
+    tag: String(tag),
+    props: props || {},
+    children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true),
+  });
+
+  const renderedCalls = [];
+  let shouldFail = false;
+  hook.mermaid = {
+    initialize() {},
+    async render(id, code) {
+      renderedCalls.push({ id, code });
+      if (shouldFail) throw new Error('syntax error at line 1');
+      return { svg: '<svg viewBox="0 0 100 60"><g><rect width="40" height="20"/></g></svg>' };
+    },
+  };
+
+  let copied = '';
+  const md = '# 架构\n\n```mermaid\nflowchart TB\n  A["前端"] --> B["后端"]\n```\n';
+  const nodes = hook.renderMarkdownSafe(md, {
+    h: reactiveH,
+    renderMermaid: true,
+    onCopy: (text) => { copied = text; },
+  });
+  await settle();
+  await settle();
+
+  assert.equal(renderedCalls.length, 1);
+  assert.match(renderedCalls[0].code, /flowchart TB/);
+
+  const diagrams = traverse(nodes, (n) => n.props?.['data-mermaid-block'] === 'true');
+  assert.equal(diagrams.length, 1);
+
+  const buttons = traverse(diagrams[0], (n) => n.tag === 'button');
+  assert.equal(buttons.length, 5);
+  for (const btn of buttons) {
+    assert.ok(typeof btn.props?.title === 'string' && btn.props.title.length > 0);
+    assert.ok(typeof btn.props?.['aria-label'] === 'string' && btn.props['aria-label'].length > 0);
+    const svgs = traverse(btn, (n) => n.tag === 'svg');
+    assert.equal(svgs.length, 1, '图表工具栏按钮必须只包含 SVG 图标');
+  }
+
+  const copyBtn = buttons.find((b) => b.props['aria-label'] === '复制图表源码');
+  copyBtn.props.onClick();
+  assert.match(copied, /A\["前端"\] --> B\["后端"\]/);
+
+  const zoomInBtn = buttons.find((b) => b.props['aria-label'] === '放大图表');
+  const zoomOutBtn = buttons.find((b) => b.props['aria-label'] === '缩小图表');
+  const resetBtn = buttons.find((b) => b.props['aria-label'] === '重置缩放');
+  const zoomLabelNode = traverse(diagrams[0], (n) => n.props?.class === 'repo-wiki-diagram-zoom')[0];
+  const zoomFn = zoomLabelNode.children[0];
+  assert.equal(typeof zoomFn, 'function');
+  assert.equal(zoomFn(), '100%');
+  zoomInBtn.props.onClick();
+  assert.equal(zoomFn(), '120%');
+  zoomOutBtn.props.onClick();
+  assert.equal(zoomFn(), '100%');
+  zoomInBtn.props.onClick();
+  resetBtn.props.onClick();
+  assert.equal(zoomFn(), '100%');
+
+  const toggleBtn = buttons.find((b) => b.props['aria-label'] === '切换源码视图');
+  const bodyFn = diagrams[0].children.find((c) => typeof c === 'function');
+  assert.equal(bodyFn().props?.['data-mermaid-rendered'], 'true');
+  toggleBtn.props.onClick();
+  const sourceView = bodyFn();
+  assert.equal(sourceView.tag, 'pre');
+  assert.equal(sourceView.props?.['data-lang'], 'mermaid');
+
+  shouldFail = true;
+  const failNodes = hook.renderMarkdownSafe('```mermaid\ninvalid >>>\n```', { h: reactiveH, renderMermaid: true });
+  await settle();
+  await settle();
+  const failDiagram = traverse(failNodes, (n) => n.props?.['data-mermaid-block'] === 'true')[0];
+  const failBodyFn = failDiagram.children.find((c) => typeof c === 'function');
+  const fallback = failBodyFn();
+  assert.equal(fallback.props?.class, 'repo-wiki-diagram-fallback');
+  const errBanner = traverse(fallback, (n) => n.props?.class === 'repo-wiki-diagram-error')[0];
+  assert.ok(errBanner, '失败时应显示降级提示');
+  const fallbackPre = traverse(fallback, (n) => n.tag === 'pre' && n.props?.['data-lang'] === 'mermaid')[0];
+  assert.ok(fallbackPre, '失败时应保留 Mermaid 源码块');
+  harness.unmount();
+});
