@@ -127,9 +127,11 @@ const PANEL_CSS = `
 .repo-wiki-diagram-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-bottom:1px solid var(--border-soft,#2e2e32);background:var(--bg-panel-head,var(--bg-elev-2,#1f1f22));font-size:12px}
 .repo-wiki-diagram-label{display:inline-flex;align-items:center;gap:6px;color:var(--text-dim,#a0a0a8);font-weight:500;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .repo-wiki-diagram-zoom{font-size:11px;color:var(--text-faint,#8a8a94);font-family:var(--mono,ui-monospace,monospace)}
-.repo-wiki-diagram-viewport{overflow:auto;padding:12px;max-height:560px;background:var(--bg-code,#17171a)}
+.repo-wiki-diagram-viewport{overflow:auto;padding:12px;max-height:560px;background:var(--bg-elev,#0d0d0f)}
 .repo-wiki-diagram-canvas{display:inline-block;transform-origin:0 0;min-width:100%}
-.repo-wiki-diagram-canvas svg{display:block;max-width:none;height:auto;margin:0 auto}
+.repo-wiki-diagram-canvas svg{display:block;max-width:none;height:auto;margin:0 auto;background:transparent}
+.repo-wiki-diagram-canvas.fit{display:block;width:100%;min-width:0}
+.repo-wiki-diagram-canvas.fit svg{width:100%;max-width:100%;height:auto}
 .repo-wiki-diagram-status{padding:18px 12px;text-align:center;color:var(--text-dim,#a0a0a8);font-size:12px}
 .repo-wiki-diagram-error{padding:6px 10px;border-bottom:1px solid var(--border-soft,#2e2e32);color:var(--warn,#e0b341);background:var(--warn-bg,#2a2517);font-size:12px}
 .repo-wiki-diagram pre.repo-wiki-code-block{margin:0;border:0;border-radius:0}
@@ -416,27 +418,86 @@ function detectMermaidTheme() {
   return 'dark';
 }
 
+function buildMermaidConfig(theme) {
+  const isDark = theme === 'dark';
+  return {
+    startOnLoad: false,
+    securityLevel: 'strict',
+    htmlLabels: false,
+    theme: 'base',
+    darkMode: isDark,
+    flowchart: { useMaxWidth: false, htmlLabels: false },
+    sequence: { useMaxWidth: false },
+    themeVariables: isDark
+      ? {
+          darkMode: true,
+          background: '#0d0d0f',
+          primaryColor: '#1a2330',
+          primaryTextColor: '#e5e5e7',
+          primaryBorderColor: '#4a6b94',
+          secondaryColor: '#151922',
+          secondaryTextColor: '#e5e5e7',
+          secondaryBorderColor: '#343b48',
+          tertiaryColor: '#12151c',
+          tertiaryTextColor: '#e5e5e7',
+          tertiaryBorderColor: '#2c313c',
+          mainBkg: '#1a2330',
+          nodeBkg: '#1a2330',
+          nodeBorder: '#4a6b94',
+          nodeTextColor: '#e5e5e7',
+          textColor: '#e5e5e7',
+          titleColor: '#fafafa',
+          lineColor: '#7c96b8',
+          arrowheadColor: '#7c96b8',
+          clusterBkg: '#12151c',
+          clusterBorder: '#343b48',
+          edgeLabelBackground: '#151922',
+          labelBackground: '#151922',
+          actorBkg: '#1a2330',
+          actorBorder: '#4a6b94',
+          actorTextColor: '#e5e5e7',
+          signalColor: '#7c96b8',
+          signalTextColor: '#e5e5e7',
+          noteBkgColor: '#201a0c',
+          noteBorderColor: '#493a15',
+          noteTextColor: '#e5b553',
+          fontFamily: '-apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif',
+          fontSize: '13px',
+        }
+      : {
+          darkMode: false,
+          background: '#ffffff',
+          primaryColor: '#eef4ff',
+          primaryTextColor: '#1e2430',
+          primaryBorderColor: '#6d93c9',
+          secondaryColor: '#f5f7fb',
+          secondaryTextColor: '#1e2430',
+          secondaryBorderColor: '#c3cedf',
+          tertiaryColor: '#f6f8fc',
+          tertiaryTextColor: '#1e2430',
+          tertiaryBorderColor: '#cbd5e1',
+          mainBkg: '#eef4ff',
+          nodeBkg: '#eef4ff',
+          nodeBorder: '#6d93c9',
+          nodeTextColor: '#1e2430',
+          textColor: '#1e2430',
+          titleColor: '#111827',
+          lineColor: '#5a7394',
+          arrowheadColor: '#5a7394',
+          clusterBkg: '#f6f8fc',
+          clusterBorder: '#cbd5e1',
+          edgeLabelBackground: '#ffffff',
+          labelBackground: '#ffffff',
+          fontFamily: '-apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif',
+          fontSize: '13px',
+        },
+  };
+}
+
 function configureMermaid(api) {
   if (!api || typeof api.initialize !== 'function') return;
   const theme = detectMermaidTheme();
-  api.initialize({
-    startOnLoad: false,
-    securityLevel: 'strict',
-    theme,
-    flowchart: { useMaxWidth: false, htmlLabels: false },
-    sequence: { useMaxWidth: false },
-    themeVariables: theme === 'dark'
-      ? {
-          background: 'transparent',
-          primaryColor: '#263244',
-          primaryTextColor: '#eef2f8',
-          primaryBorderColor: '#5a7da8',
-          lineColor: '#8aa4c8',
-          secondaryColor: '#1e2633',
-          tertiaryColor: '#1a1f28',
-        }
-      : { background: 'transparent' },
-  });
+  api.initialize(buildMermaidConfig(theme));
 }
 
 async function loadMermaidRuntime() {
@@ -577,6 +638,7 @@ function renderMermaidBlock(code, opts = {}) {
   const [loading, setLoading] = createSignal(true);
   const [showSource, setShowSource] = createSignal(false);
   const [zoom, setZoom] = createSignal(1);
+  const [fitWidth, setFitWidth] = createSignal(false);
 
   const clampZoom = (v) => Math.max(0.5, Math.min(2.5, Math.round(v * 100) / 100));
 
@@ -606,6 +668,9 @@ function renderMermaidBlock(code, opts = {}) {
         const safeNode = sanitizeSvgMarkup(svgText);
         if (safeNode) {
           setSvgNode(safeNode);
+          const vb = String(safeNode.getAttribute?.('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+          const svgWidth = vb.length === 4 && Number.isFinite(vb[2]) ? vb[2] : Number(safeNode.getAttribute?.('width') || 0);
+          if (svgWidth > 900) setFitWidth(true);
         } else if (typeof DOMParser === 'undefined') {
           // 无 DOMParser 的纯测试环境保留状态标记
           setSvgFallbackText(svgText);
@@ -634,7 +699,7 @@ function renderMermaidBlock(code, opts = {}) {
         'span',
         { class: 'repo-wiki-diagram-label' },
         label,
-        hh('span', { class: 'repo-wiki-diagram-zoom' }, () => `${Math.round(zoom() * 100)}%`),
+        hh('span', { class: 'repo-wiki-diagram-zoom' }, () => (fitWidth() ? '适应' : `${Math.round(zoom() * 100)}%`)),
       ),
       hh(
         'span',
@@ -643,19 +708,35 @@ function renderMermaidBlock(code, opts = {}) {
           icon: 'zoomOut',
           title: '缩小图表',
           label: '缩小图表',
-          onClick: () => setZoom((z) => clampZoom(z - 0.2)),
+          onClick: () => {
+            setFitWidth(false);
+            setZoom((z) => clampZoom(z - 0.2));
+          },
         }),
         iconButton({
           icon: 'zoomIn',
           title: '放大图表',
           label: '放大图表',
-          onClick: () => setZoom((z) => clampZoom(z + 0.2)),
+          onClick: () => {
+            setFitWidth(false);
+            setZoom((z) => clampZoom(z + 0.2));
+          },
+        }),
+        iconButton({
+          icon: 'fitWidth',
+          title: '适应画布宽度',
+          label: '适应画布宽度',
+          active: false,
+          onClick: () => setFitWidth((v) => !v),
         }),
         iconButton({
           icon: 'resetZoom',
           title: '重置缩放为 100%',
           label: '重置缩放',
-          onClick: () => setZoom(1),
+          onClick: () => {
+            setFitWidth(false);
+            setZoom(1);
+          },
         }),
         iconButton({
           icon: 'code',
@@ -688,6 +769,7 @@ function renderMermaidBlock(code, opts = {}) {
         );
       }
       const node = svgNode();
+      const isFit = fitWidth();
       const scale = zoom();
       if (node) {
         return hh(
@@ -695,7 +777,9 @@ function renderMermaidBlock(code, opts = {}) {
           { class: 'repo-wiki-diagram-viewport' },
           hh(
             'div',
-            { class: 'repo-wiki-diagram-canvas', style: `transform: scale(${scale}); width: ${Math.round(100 / Math.min(scale, 1))}%` },
+            isFit
+              ? { class: 'repo-wiki-diagram-canvas fit' }
+              : { class: 'repo-wiki-diagram-canvas', style: `transform: scale(${scale}); width: ${Math.round(100 / Math.min(scale, 1))}%` },
             node,
           ),
         );
@@ -2085,6 +2169,7 @@ const ICONS = {
   info: 'M8 1.8A6.2 6.2 0 1 0 8 14.2A6.2 6.2 0 0 0 8 1.8zM8 7.2v3.6M8 5.2v.2',
   zoomIn: 'M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7L14 14M7 4.8v4.4M4.8 7h4.4',
   zoomOut: 'M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7L14 14M4.8 7h4.4',
+  fitWidth: 'M2.5 3.5v9M13.5 3.5v9M5.5 8h5M7 6L5 8l2 2M9 6l2 2-2 2',
   resetZoom: 'M3 6V3h3M13 6V3h-3M3 10v3h3M13 10v3h-3',
   code: 'M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5M9 3.5l-2 9',
 };
@@ -2616,6 +2701,7 @@ if (TEST_HOOK) {
   TEST_HOOK.RepoWikiPanel = RepoWikiPanel;
   TEST_HOOK.DEFAULT_CONFIG_UI = DEFAULT_CONFIG_UI;
   TEST_HOOK.classifyMermaidType = classifyMermaidType;
+  TEST_HOOK.buildMermaidConfig = buildMermaidConfig;
   TEST_HOOK.sanitizeSvgMarkup = sanitizeSvgMarkup;
   TEST_HOOK.renderMermaidBlock = renderMermaidBlock;
   TEST_HOOK.loadMermaidRuntime = loadMermaidRuntime;

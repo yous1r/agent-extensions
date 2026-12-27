@@ -387,6 +387,7 @@ function mountPanelHarness({ pendingQueries = new Map(), apiOverrides = {} } = {
 
   const harness = {
     hook,
+    context,
     rt,
     wb,
     props,
@@ -1291,10 +1292,13 @@ test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/�
     children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true),
   });
 
+  const initConfigs = [];
   const renderedCalls = [];
   let shouldFail = false;
   hook.mermaid = {
-    initialize() {},
+    initialize(cfg) {
+      initConfigs.push(cfg);
+    },
     async render(id, code) {
       renderedCalls.push({ id, code });
       if (shouldFail) throw new Error('syntax error at line 1');
@@ -1312,6 +1316,14 @@ test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/�
   await settle();
   await settle();
 
+  assert.ok(initConfigs.length >= 1, '渲染前应调用 mermaid.initialize');
+  const lastInit = initConfigs[initConfigs.length - 1];
+  assert.equal(lastInit.htmlLabels, false, 'Mermaid 11 必须在顶层禁用 htmlLabels 以输出纯 SVG 文本');
+  assert.equal(lastInit.flowchart?.htmlLabels, false);
+  assert.equal(lastInit.theme, 'base');
+  assert.equal(lastInit.darkMode, true);
+  assert.ok(lastInit.themeVariables?.mainBkg && lastInit.themeVariables?.clusterBkg && lastInit.themeVariables?.nodeTextColor);
+
   assert.equal(renderedCalls.length, 1);
   assert.match(renderedCalls[0].code, /flowchart TB/);
 
@@ -1319,7 +1331,7 @@ test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/�
   assert.equal(diagrams.length, 1);
 
   const buttons = traverse(diagrams[0], (n) => n.tag === 'button');
-  assert.equal(buttons.length, 5);
+  assert.equal(buttons.length, 6);
   for (const btn of buttons) {
     assert.ok(typeof btn.props?.title === 'string' && btn.props.title.length > 0);
     assert.ok(typeof btn.props?.['aria-label'] === 'string' && btn.props['aria-label'].length > 0);
@@ -1333,6 +1345,7 @@ test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/�
 
   const zoomInBtn = buttons.find((b) => b.props['aria-label'] === '放大图表');
   const zoomOutBtn = buttons.find((b) => b.props['aria-label'] === '缩小图表');
+  const fitBtn = buttons.find((b) => b.props['aria-label'] === '适应画布宽度');
   const resetBtn = buttons.find((b) => b.props['aria-label'] === '重置缩放');
   const zoomLabelNode = traverse(diagrams[0], (n) => n.props?.class === 'repo-wiki-diagram-zoom')[0];
   const zoomFn = zoomLabelNode.children[0];
@@ -1340,6 +1353,8 @@ test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/�
   assert.equal(zoomFn(), '100%');
   zoomInBtn.props.onClick();
   assert.equal(zoomFn(), '120%');
+  fitBtn.props.onClick();
+  assert.equal(zoomFn(), '适应');
   zoomOutBtn.props.onClick();
   assert.equal(zoomFn(), '100%');
   zoomInBtn.props.onClick();
@@ -1366,5 +1381,77 @@ test('Mermaid 图表渲染：类型识别、正常渲染、缩放/源码切换/�
   assert.ok(errBanner, '失败时应显示降级提示');
   const fallbackPre = traverse(fallback, (n) => n.tag === 'pre' && n.props?.['data-lang'] === 'mermaid')[0];
   assert.ok(fallbackPre, '失败时应保留 Mermaid 源码块');
+  harness.unmount();
+});
+
+test('Mermaid 11 配置与 SVG 安全净化：强制纯 SVG 文本、暗/亮主题变量与剥离 foreignObject/script', () => {
+  const harness = mountPanelHarness();
+  const { hook } = harness;
+
+  const darkCfg = hook.buildMermaidConfig('dark');
+  assert.equal(darkCfg.htmlLabels, false);
+  assert.equal(darkCfg.flowchart.htmlLabels, false);
+  assert.equal(darkCfg.theme, 'base');
+  assert.equal(darkCfg.darkMode, true);
+  assert.equal(darkCfg.themeVariables.darkMode, true);
+  assert.notEqual(darkCfg.themeVariables.background, 'transparent');
+  assert.ok(darkCfg.themeVariables.mainBkg && darkCfg.themeVariables.nodeBorder);
+  assert.ok(darkCfg.themeVariables.clusterBkg && darkCfg.themeVariables.clusterBorder);
+  assert.ok(darkCfg.themeVariables.nodeTextColor && darkCfg.themeVariables.titleColor);
+
+  const lightCfg = hook.buildMermaidConfig('default');
+  assert.equal(lightCfg.htmlLabels, false);
+  assert.equal(lightCfg.theme, 'base');
+  assert.equal(lightCfg.darkMode, false);
+  assert.equal(lightCfg.themeVariables.darkMode, false);
+
+  const makeEl = (tag, attrs = {}, children = []) => ({
+    nodeType: 1,
+    nodeName: tag,
+    localName: tag,
+    attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+    childNodes: children,
+    textContent: children.filter((c) => c.nodeType === 3).map((c) => c.nodeValue).join(''),
+  });
+  const makeText = (val) => ({ nodeType: 3, nodeValue: val });
+  const fakeRoot = makeEl('svg', { viewBox: '0 0 200 100', onclick: 'alert(1)' }, [
+    makeEl('g', { class: 'node' }, [
+      makeEl('rect', { width: '80', height: '30', fill: '#1a2330' }),
+      makeEl('text', { x: '40', y: '18' }, [makeEl('tspan', {}, [makeText('host-core (1)')])]),
+      makeEl('foreignObject', { width: '80', height: '30' }, [makeEl('div', {}, [makeText('dropped')])]),
+      makeEl('script', {}, [makeText('evil()')]),
+    ]),
+  ]);
+
+  const createdDoc = {
+    createTextNode: (v) => ({ nodeType: 3, nodeValue: v }),
+    createElementNS: (_ns, tag) => ({
+      tag,
+      attrs: {},
+      children: [],
+      textContent: '',
+      setAttribute(k, v) { this.attrs[k] = v; },
+      appendChild(c) { this.children.push(c); },
+    }),
+  };
+
+  harness.context.DOMParser = class {
+    parseFromString() {
+      return { documentElement: fakeRoot, querySelector: () => null };
+    }
+  };
+  try {
+    const clean = hook.sanitizeSvgMarkup('<svg/>', createdDoc);
+    assert.ok(clean);
+    assert.equal(clean.tag, 'svg');
+    assert.equal(clean.attrs.onclick, undefined);
+    const serialized = JSON.stringify(clean);
+    assert.ok(serialized.includes('host-core (1)'), '必须保留纯 SVG text/tspan 节点文字');
+    assert.equal(serialized.includes('foreignObject'), false, '必须剥离 foreignObject');
+    assert.equal(serialized.includes('script'), false, '必须剥离 script');
+  } finally {
+    delete harness.context.DOMParser;
+  }
+
   harness.unmount();
 });
