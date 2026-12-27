@@ -1,6 +1,6 @@
 {
   "name": "workbench-plugin-repo-wiki",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Workbench plugin: Repo Wiki — RepoWiki-compatible knowledge tree with catalog import/derive, incremental updates, staged preview and apply",

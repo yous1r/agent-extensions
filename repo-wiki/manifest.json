@@ -2,7 +2,7 @@
   "id": "repo-wiki",
   "kind": "service",
   "apiVersion": 1,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "name": "仓库 Wiki",
   "description": "将代码仓库自动整理为与 RepoWiki 兼容的知识库（默认 .qoder/repowiki/zh）：导入已有主题目录或从代码派生，随源码变化增量更新主题页与元数据，暂存预览后确认写入，并以专用卡片按项目浏览。",
   "entry": "index.mjs",
