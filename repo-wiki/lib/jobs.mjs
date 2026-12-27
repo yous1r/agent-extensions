@@ -21,6 +21,7 @@ import {
   buildPagePlan,
   collectCandidateFiles,
   manifestDraftsEqual,
+  recomputeRepoWikiMetadataPage,
   summarizePlan,
 } from './plan.mjs';
 import {
@@ -28,7 +29,8 @@ import {
   loadExcerpts,
   mergeUsage,
 } from './generate.mjs';
-import { RepoWikiError, assertSafePageFile, joinPosix } from './paths.mjs';
+import { REPOWIKI_META_FILE, RepoWikiError, assertSafeManagedFile, joinPosix } from './paths.mjs';
+import { readTopicCatalog } from './repowiki.mjs';
 import { isRecord, utf8Bytes } from './util.mjs';
 
 const APPLY_PAGE_MAX_BYTES = 512 * 1024;
@@ -84,7 +86,8 @@ async function readExistingOutputs(project, outputDir, files, signal) {
         exists: true,
         sha256: typeof res.sha256 === 'string' && /^[a-f0-9]{64}$/.test(res.sha256)
           ? res.sha256
-          : null,
+          : hashContent(res.text ?? ''),
+        bytes: typeof res.bytes === 'number' ? res.bytes : utf8Bytes(res.text ?? ''),
       });
     } catch (err) {
       if (isAbortError(err, signal)) throw new RepoWikiError('ABORTED', '生成已取消');
@@ -134,6 +137,27 @@ export async function runGenerate(jobCtx, services) {
   if (manifestResult.status === 'corrupt' || manifestResult.status === 'unsupported') {
     warnings.push(`manifest-${manifestResult.status}`);
   }
+  const catalogInfo = config.repoWikiLayout === true
+    ? await readTopicCatalog(project, outputDir, signal)
+    : null;
+  if (catalogInfo !== null && catalogInfo.source === 'none') warnings.push('repowiki-catalog-none');
+  if (catalogInfo !== null && catalogInfo.source === 'imported') warnings.push('repowiki-catalog-imported');
+  let structuralChange = false;
+  if (config.repoWikiLayout === true) {
+    try {
+      const prevSnap = decodeSnapshotState(await project.state.get('scan-snapshot'));
+      if (prevSnap !== null && !prevSnap.treeTruncated && !snapshot.treeTruncated) {
+        const prevKeys = new Set(prevSnap.entries.map((e) => `${e.type}:${e.path}`));
+        const curKeys = new Set((snapshot.entries ?? []).map((e) => `${e.type}:${e.path}`));
+        if (prevKeys.size !== curKeys.size) structuralChange = true;
+        else {
+          for (const key of curKeys) if (!prevKeys.has(key)) { structuralChange = true; break; }
+        }
+      }
+    } catch {
+      structuralChange = false;
+    }
+  }
   const candidateFiles = collectCandidateFiles({
     snapshot,
     facts,
@@ -141,6 +165,7 @@ export async function runGenerate(jobCtx, services) {
     config,
     manifestResult,
     projectName,
+    catalogInfo,
   });
   const existingOutputs = await readExistingOutputs(project, outputDir, candidateFiles, signal);
   const plan = buildPagePlan({
@@ -150,6 +175,8 @@ export async function runGenerate(jobCtx, services) {
     config,
     manifestResult,
     existingOutputs,
+    catalogInfo,
+    structuralChange,
     mode,
     overwriteUserModified,
     nowIso,
@@ -196,6 +223,7 @@ export async function runGenerate(jobCtx, services) {
       page.errorCode = errorCodeOf(err);
       page.errorMessage = shortMessage(err);
       page.warnings = [];
+      page.present = page.filePresentBefore === true;
       failures.push({ pageId: page.id, file: page.file, errorCode: page.errorCode });
     }
     doneNarr += 1;
@@ -222,6 +250,16 @@ export async function runGenerate(jobCtx, services) {
       ];
       indexPage.markdown = renderIndexPage({ projectName, pages: visibleForIndex });
     }
+  }
+
+  // RepoWiki 元数据随最终页面状态（含失败页）重新计算
+  if (config.repoWikiLayout === true) {
+    for (const page of plan.pages) {
+      if (page.kind === 'narrative' && page.action === 'failed') {
+        page.present = page.filePresentBefore === true;
+      }
+    }
+    recomputeRepoWikiMetadataPage(plan, { nowIso });
   }
 
   // 暂存变更页面（不写项目文件）
@@ -314,6 +352,9 @@ export async function runGenerate(jobCtx, services) {
       conflictExisting: p.conflictExisting === true,
       expectedOldHash: p.expectedOldHash ?? null,
       staged: p.staged === true,
+      ...(p.parentId === undefined ? {} : { parentId: p.parentId }),
+      ...(Number.isInteger(p.depth) ? { depth: p.depth } : {}),
+      ...(Number.isInteger(p.order) ? { order: p.order } : {}),
       ...(p.errorCode === undefined ? {} : { errorCode: p.errorCode }),
       ...(p.errorMessage === undefined ? {} : { errorMessage: p.errorMessage }),
       ...(Array.isArray(p.warnings) && p.warnings.length > 0 ? { warnings: p.warnings } : {}),
@@ -324,6 +365,7 @@ export async function runGenerate(jobCtx, services) {
     usage,
     manifestStatus: manifestResult.status,
     manifestChanged,
+    ...(config.repoWikiLayout === true ? { repoWiki: { origin: plan.repoWiki?.origin ?? null, metadataFile: REPOWIKI_META_FILE } } : {}),
     warnings: [...new Set(warnings)],
   };
   jobCtx.progress({ phase: 'staged', done: plan.pages.length, total: plan.pages.length });
@@ -354,13 +396,13 @@ function validatePreviewMeta(raw) {
     if (!isRecord(p) || typeof p.id !== 'string' || typeof p.file !== 'string') {
       throw new RepoWikiError('INVALID_PREVIEW', '预览页面条目非法');
     }
-    assertSafePageFile(p.file);
+    assertSafeManagedFile(p.file);
   }
   for (const d of raw.deletions) {
     if (!isRecord(d) || typeof d.id !== 'string' || typeof d.file !== 'string') {
       throw new RepoWikiError('INVALID_PREVIEW', '预览删除条目非法');
     }
-    assertSafePageFile(d.file);
+    assertSafeManagedFile(d.file);
     if (typeof d.oldContentHash !== 'string' || !/^[a-f0-9]{64}$/.test(d.oldContentHash)) {
       throw new RepoWikiError('INVALID_PREVIEW', '预览删除条目缺少旧哈希');
     }
@@ -417,21 +459,24 @@ export async function runApply(jobCtx) {
   const draftByFile = new Map(draftManifest.pages.map((p) => [p.file, p]));
 
   const stagedNames = new Set(stagedList.map((f) => f.path));
-  const allowedStaged = (p) => p === 'manifest.json' || p === '_preview.json' || p.endsWith('.md');
+  const allowedStaged = (p) => p === 'manifest.json' || p === '_preview.json' || p === REPOWIKI_META_FILE || p.endsWith('.md');
   for (const name of stagedNames) {
     if (!allowedStaged(name)) throw new RepoWikiError('INVALID_PREVIEW', `暂存区存在非法文件：${name}`);
   }
   const metaPagesByFile = new Map();
   for (const p of previewMeta.pages) {
     try {
-      assertSafePageFile(p.file);
+      assertSafeManagedFile(p.file);
     } catch (err) {
       throw new RepoWikiError('INVALID_PREVIEW', `预览页面路径非法：${shortMessage(err)}`);
     }
     metaPagesByFile.set(p.file, p);
   }
   const pagePlans = [];
-  for (const name of [...stagedNames].filter((p) => p.endsWith('.md')).sort()) {
+  const stagedPageFiles = [...stagedNames]
+    .filter((p) => p !== 'manifest.json' && p !== '_preview.json')
+    .sort();
+  for (const name of stagedPageFiles) {
     const metaPage = metaPagesByFile.get(name);
     if (metaPage === undefined || (metaPage.action !== 'create' && metaPage.action !== 'update')) {
       throw new RepoWikiError('INVALID_PREVIEW', `暂存页面未在预览计划中：${name}`);
@@ -526,7 +571,7 @@ export async function runApply(jobCtx) {
   const deletionConflicts = [];
   const failedDeletes = [];
   for (const del of previewMeta.deletions) {
-    assertSafePageFile(del.file);
+    assertSafeManagedFile(del.file);
     const current = await readCurrent(del.file);
     if (!current.exists) continue;
     const oldEntry = oldManifest !== null ? oldByFile.get(del.file) : undefined;
@@ -829,6 +874,54 @@ export async function runStatus(queryCtx) {
 
   const manifestResult = await readManifest(project, outputDir, signal);
   if (manifestResult.status === 'missing') {
+    if (config.repoWikiLayout === true) {
+      const catalog = await readTopicCatalog(project, outputDir, signal);
+      if (catalog.source === 'imported' && Array.isArray(catalog.topics)) {
+        const importedPages = [];
+        for (const t of catalog.topics) {
+          const rel = joinPosix(outputDir, t.file);
+          let st = { exists: false };
+          try {
+            st = await project.stat(rel);
+          } catch (err) {
+            if (isAbortError(err, signal)) throw new RepoWikiError('ABORTED', '查询已取消');
+            st = { exists: false };
+          }
+          const exists = st.exists === true && st.type !== 'dir';
+          importedPages.push({
+            id: t.id,
+            file: t.file,
+            title: t.title,
+            kind: 'narrative',
+            generatedBy: 'imported',
+            model: null,
+            status: exists ? 'fresh' : 'missing-file',
+            path: typeof project.resolvePath === 'function' ? project.resolvePath(rel) : rel,
+            updatedAt: null,
+            factsDigest: null,
+            parentId: t.parentId,
+            depth: t.depth,
+            order: t.order,
+            description: t.description,
+          });
+        }
+        return {
+          schemaVersion: 1,
+          outputDir,
+          generated: true,
+          imported: true,
+          manifestStatus: 'missing',
+          freshness: 'unknown',
+          generatedAt: null,
+          model: null,
+          modelDisabled: config.model === '',
+          config: baseConfig,
+          stalePages: importedPages.filter((p) => p.status !== 'fresh').map((p) => p.id),
+          pages: importedPages,
+          warnings: ['manifest-missing-imported'],
+        };
+      }
+    }
     return {
       schemaVersion: 1,
       outputDir,
@@ -941,6 +1034,9 @@ export async function runStatus(queryCtx) {
   let readBudgetPages = STATUS_READ_BUDGET_PAGES;
   let budgetExceeded = false;
   const pages = [];
+  const changedPathList = [...changedPaths];
+  const hitsChanged = (sourcePath) => changedPaths.has(sourcePath) ||
+    changedPathList.some((c) => c.startsWith(`${sourcePath}/`));
   const pageOrderIndex = new Map(manifest.pages.map((p, i) => [p.id, i]));
   void pageOrderIndex;
   for (const page of manifest.pages) {
@@ -998,17 +1094,23 @@ export async function runStatus(queryCtx) {
         status = 'user-modified';
       }
     }
-    if (known && status === 'fresh' && config.model === '' && page.kind === 'narrative') {
+    if (known && status === 'fresh' && config.model === '' && page.kind === 'narrative' && page.generatedBy === 'model') {
       status = 'model-disabled';
     }
     if (known && (status === 'fresh' || status === 'model-disabled')) {
-      if (snapshotUsable) {
+      if (snapshotUsable && page.kind !== 'artifact') {
+        const importedRepoWiki = config.repoWikiLayout === true && page.kind === 'narrative' && page.generatedBy === 'imported';
+        const sourceHit = (page.sources ?? []).some((s) => hitsChanged(s.path));
         if (changedPaths.size > 0) {
           if (structuralChange) {
-            status = 'stale';
+            if (!importedRepoWiki) {
+              status = 'stale';
+            } else if (sourceHit || (page.sources ?? []).length === 0 || page.parentId == null) {
+              status = 'stale';
+            }
           } else if (page.kind === 'fact') {
             status = 'stale';
-          } else if ((page.sources ?? []).some((s) => changedPaths.has(s.path))) {
+          } else if (sourceHit) {
             status = 'stale';
           }
         }
@@ -1028,6 +1130,9 @@ export async function runStatus(queryCtx) {
       path: typeof project.resolvePath === 'function' ? project.resolvePath(rel) : rel,
       updatedAt: page.generatedAt,
       factsDigest: page.factsDigest,
+      ...(page.parentId === undefined ? {} : { parentId: page.parentId }),
+      ...(Number.isInteger(page.depth) ? { depth: page.depth } : {}),
+      ...(Number.isInteger(page.order) ? { order: page.order } : {}),
     });
   }
 

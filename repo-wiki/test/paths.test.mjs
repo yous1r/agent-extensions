@@ -19,10 +19,13 @@ function expectCode(fn, code) {
 }
 
 test('validateOutputDir：默认值、合法相对路径与保护目录/越界/非法输入拒绝', () => {
+  assert.equal(DEFAULT_OUTPUT_DIR, '.qoder/repowiki/zh');
   assert.equal(validateOutputDir(undefined), DEFAULT_OUTPUT_DIR);
   assert.equal(validateOutputDir(null), DEFAULT_OUTPUT_DIR);
   assert.equal(validateOutputDir(''), DEFAULT_OUTPUT_DIR);
   assert.equal(validateOutputDir('docs/repo-wiki'), 'docs/repo-wiki');
+  assert.equal(validateOutputDir('.qoder/repowiki/zh'), '.qoder/repowiki/zh');
+  assert.equal(validateOutputDir('.qoder\\repowiki\\zh'), '.qoder/repowiki/zh');
   assert.equal(validateOutputDir('wiki'), 'wiki');
   assert.equal(validateOutputDir('docs\\repo-wiki'), 'docs/repo-wiki');
   assert.equal(validateOutputDir('  docs/repo-wiki  '), 'docs/repo-wiki');
@@ -42,6 +45,8 @@ test('validateOutputDir：默认值、合法相对路径与保护目录/越界/�
   expectCode(() => validateOutputDir('node_modules/pkg'), 'OUTPUT_DIR_INVALID');
   expectCode(() => validateOutputDir('docs/.wb-data'), 'OUTPUT_DIR_INVALID');
   expectCode(() => validateOutputDir('manifest.json'), 'OUTPUT_DIR_INVALID');
+  expectCode(() => validateOutputDir('docs/con'), 'OUTPUT_DIR_INVALID');
+  expectCode(() => validateOutputDir('docs/bad:name'), 'OUTPUT_DIR_INVALID');
 });
 
 test('normalizeRelPath：拒绝绝对路径/UNC/NUL/空段/..，规范化反斜杠', () => {
@@ -73,10 +78,15 @@ test('slugify / shortHash：确定性、合法字符与中文/符号兜底', () 
   assert.notEqual(shortHash('abc'), shortHash('abd'));
 });
 
-test('assertSafePageFile：仅允许根目录/ modules / flows 下的安全 Markdown 页面名', () => {
+test('assertSafePageFile：仅允许根目录/ modules / flows / RepoWiki content 下的安全 Markdown 页面名', () => {
   assert.equal(assertSafePageFile('overview.md'), 'overview.md');
   assert.equal(assertSafePageFile('modules/core-ui.md'), 'modules/core-ui.md');
   assert.equal(assertSafePageFile('flows/login-flow.md'), 'flows/login-flow.md');
+  assert.equal(assertSafePageFile('content/项目概览与核心概念.md'), 'content/项目概览与核心概念.md');
+  assert.equal(
+    assertSafePageFile('content/内置插件详解/repo-wiki（仓库 Wiki）/模型叙述层生成/模型叙述层生成.md'),
+    'content/内置插件详解/repo-wiki（仓库 Wiki）/模型叙述层生成/模型叙述层生成.md',
+  );
   expectCode(() => assertSafePageFile('manifest.json'), 'PAGE_FILE_INVALID');
   expectCode(() => assertSafePageFile('note.txt'), 'PAGE_FILE_INVALID');
   expectCode(() => assertSafePageFile('../escape.md'), 'PATH_INVALID');
@@ -85,6 +95,10 @@ test('assertSafePageFile：仅允许根目录/ modules / flows 下的安全 Mark
   expectCode(() => assertSafePageFile('modules/.md'), 'PAGE_FILE_INVALID');
   expectCode(() => assertSafePageFile('modules/a/b.md'), 'PAGE_FILE_INVALID');
   expectCode(() => assertSafePageFile('.hidden.md'), 'PAGE_FILE_INVALID');
+  expectCode(() => assertSafePageFile('content/.hidden.md'), 'PAGE_FILE_INVALID');
+  expectCode(() => assertSafePageFile('content/a/con.md'), 'PAGE_FILE_INVALID');
+  expectCode(() => assertSafePageFile('content/a/note.txt'), 'PAGE_FILE_INVALID');
+  expectCode(() => assertSafePageFile('meta/repowiki-metadata.json'), 'PAGE_FILE_INVALID');
 });
 
 test('路径拼接与工具', () => {

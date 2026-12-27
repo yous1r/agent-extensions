@@ -1,15 +1,16 @@
 /**
  * repo-wiki 插件配置解析：默认值 + 宿主 schema 校验后的运行时夹取（每次查询/作业启动读取快照）。
  */
-import { validateOutputDir } from './paths.mjs';
+import { DEFAULT_OUTPUT_DIR, validateOutputDir } from './paths.mjs';
 import { clampInt } from './util.mjs';
 
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 
 export const CONFIG_DEFAULTS = Object.freeze({
   model: '',
   thinkingLevel: '',
-  outputDir: 'docs/repo-wiki',
+  outputDir: DEFAULT_OUTPUT_DIR,
+  autoUpdate: false,
   maxModelPagesPerRun: 24,
   pageTimeoutMs: 90000,
   maxInputBytesPerPage: 131072,
@@ -26,6 +27,8 @@ export function resolveConfig(raw) {
     model,
     thinkingLevel,
     outputDir,
+    repoWikiLayout: /(?:^|\/)repowiki\/zh$/i.test(outputDir),
+    autoUpdate: src.autoUpdate === true,
     maxModelPagesPerRun: clampInt(src.maxModelPagesPerRun, CONFIG_DEFAULTS.maxModelPagesPerRun, 1, 100),
     pageTimeoutMs: clampInt(src.pageTimeoutMs, CONFIG_DEFAULTS.pageTimeoutMs, 10000, 300000),
     maxInputBytesPerPage: clampInt(src.maxInputBytesPerPage, CONFIG_DEFAULTS.maxInputBytesPerPage, 16384, 524288),

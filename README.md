@@ -9,7 +9,7 @@
 | [context-digest](context-digest/README.md) | `service` | 在对话轮次结束后压缩历史上下文，保留原文归档和摘要索引 |
 | [continuous-collaboration](continuous-collaboration/README.md) | `scene-template` | 独立纯文本开发场景，按轮控制预算、人工确认交接、只读判卷核对。需支持 `contributes.scenes` 的新版宿主。 |
 | [session-todos](session-todos/README.md) | `tool` | 为 Pi 提供 `todo_write`、会话待办持久化和输入框上方的进度卡片 |
-| [repo-wiki](repo-wiki/README.md) | `service` | 将代码仓库整理为仓库 Wiki（静态事实层 + 可选模型叙述层），暂存预览、应用写入与专属项目卡片 |
+| [repo-wiki](repo-wiki/README.md) | `service` | 将代码仓库整理为与 RepoWiki 兼容的知识库（默认 `.qoder/repowiki/zh`），导入/派生主题目录并随源码增量更新，暂存预览、应用写入与专属项目卡片 |
 
 ## 在 Workbench 中使用
 

@@ -9,7 +9,8 @@
 import {
   MANIFEST_FILE,
   RepoWikiError,
-  assertSafePageFile,
+  assertSafeManagedFile,
+  REPOWIKI_META_FILE,
   normalizeRelPath,
 } from './paths.mjs';
 import { canonicalJson, compareStrings, sha256Hex, utf8Bytes, isRecord } from './util.mjs';
@@ -91,14 +92,14 @@ function normalizePage(raw) {
   if (!PAGE_ID_RE.test(id)) throw manifestError(`page.id 不合法：${String(raw.id)}`);
   let file;
   try {
-    file = assertSafePageFile(raw.file);
+    file = assertSafeManagedFile(raw.file);
   } catch (err) {
     throw manifestError(`page.file 不合法：${err instanceof Error ? err.message : String(err)}`);
   }
   const title = typeof raw.title === 'string' ? raw.title.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 160) : '';
   if (title === '') throw manifestError(`page.title 缺失：${id}`);
-  if (raw.kind !== 'fact' && raw.kind !== 'narrative') throw manifestError(`page.kind 不合法：${String(raw.kind)}`);
-  if (raw.generatedBy !== 'static' && raw.generatedBy !== 'model') {
+  if (file === REPOWIKI_META_FILE ? raw.kind !== 'artifact' : !['fact', 'narrative'].includes(raw.kind)) throw manifestError('page.kind 不合法');
+  if (!['static', 'model', 'imported'].includes(raw.generatedBy)) {
     throw manifestError(`page.generatedBy 不合法：${String(raw.generatedBy)}`);
   }
   if (typeof raw.contentHash !== 'string' || !HEX64_RE.test(raw.contentHash)) {
@@ -150,6 +151,9 @@ function normalizePage(raw) {
     sources: normalizeSources(raw.sources),
     sourceSetDigest,
     factsDigest,
+    ...(PAGE_ID_RE.test(raw.parentId ?? '') ? { parentId: raw.parentId } : {}),
+    ...(Number.isInteger(raw.depth) && raw.depth >= 0 && raw.depth <= 6 ? { depth: raw.depth } : {}),
+    ...(Number.isInteger(raw.order) && raw.order >= 0 && raw.order < 200 ? { order: raw.order } : {}),
   };
 }
 

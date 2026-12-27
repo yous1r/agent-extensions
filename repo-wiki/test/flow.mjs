@@ -2,6 +2,11 @@ import { createFakeProject, createFakeJobCtx, sha256Hex } from './helpers.mjs';
 import { runApply, runGenerate, runStatus } from '../lib/jobs.mjs';
 
 export const PREVIEW_JOB_ID = 'job_preview_0001';
+export const LEGACY_OUTPUT_DIR = 'docs/repo-wiki';
+
+function withLegacyDefault(config) {
+  return { ...(config ?? {}), outputDir: config?.outputDir ?? LEGACY_OUTPUT_DIR };
+}
 
 export function flowFiles() {
   return {
@@ -54,7 +59,7 @@ export function makeServices(opts = {}) {
 }
 
 export async function generatePreview({ fake, config = {}, services, params = {}, jobId = 'job_gen_0001' }) {
-  const jobCtx = createFakeJobCtx({ project: fake.project, config, params, jobId, op: 'generate' });
+  const jobCtx = createFakeJobCtx({ project: fake.project, config: withLegacyDefault(config), params, jobId, op: 'generate' });
   const result = await runGenerate(jobCtx, services);
   return {
     result,
@@ -73,7 +78,7 @@ export async function applyPreview({
 }) {
   const jobCtx = createFakeJobCtx({
     project: fake.project,
-    config,
+    config: withLegacyDefault(config),
     params: { previewJobId, ...(overwritePageIds === undefined ? {} : { overwritePageIds }) },
     previewStaged: staged,
     previewJobId,
@@ -91,7 +96,7 @@ export async function queryStatus({ fake, config = {} }) {
     hostId: 'local',
     projectPath: '/fake/project',
     params: {},
-    config,
+    config: withLegacyDefault(config),
     project: fake.project,
     signal: controller.signal,
   });

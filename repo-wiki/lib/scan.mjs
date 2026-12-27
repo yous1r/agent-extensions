@@ -176,7 +176,11 @@ export function shouldTrackPath(relPath, outputDir = '') {
   if (hasIgnoredDirSegment(relPath)) return false;
   if (IGNORED_DIRS.has(relPath.toLowerCase())) return false;
   if (isSensitivePath(relPath)) return false;
-  if (outputDir !== '' && (relPath === outputDir || isUnderDir(relPath, outputDir))) return false;
+  const lower = relPath.toLowerCase();
+  if (lower === '.qoder/repowiki' || isUnderDir(lower, '.qoder/repowiki') ||
+      lower === 'docs/repo-wiki' || isUnderDir(lower, 'docs/repo-wiki')) return false;
+  const output = outputDir.toLowerCase();
+  if (output !== '' && (lower === output || isUnderDir(lower, output))) return false;
   return true;
 }
 
@@ -255,7 +259,7 @@ export async function scanProject(project, opts = {}) {
   trackedEntries.sort((a, b) => compareStrings(a.path, b.path));
   let truncated = tree.truncated === true;
   let treeTruncated = tree.truncated === true;
-  const allFileEntries = entries.filter((e) => e.type === 'file');
+  const allFileEntries = trackedEntries.filter((e) => e.type === 'file');
   let selectedFiles = allFileEntries;
   if (allFileEntries.length > maxFiles) {
     selectedFiles = allFileEntries.slice(0, maxFiles);

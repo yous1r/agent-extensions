@@ -73,7 +73,7 @@ function completeManifest(plan, opts = {}) {
 
 test('首次计划（无模型）：事实层全部 create，index 导航生成，manifest 草稿合法且仅含事实页', async () => {
   const { snapshot, facts, factsDigest } = await snapshotOf(sampleFiles());
-  const config = resolveConfig({ model: '' });
+  const config = resolveConfig({ outputDir: 'docs/repo-wiki', model: '' });
   const plan = buildPagePlan({
     snapshot,
     facts,
@@ -121,7 +121,7 @@ test('首次计划（模型启用 + 小预算）：页数上限与 deferred、�
   const flows = deriveFlows(snapshot, facts);
   assert.ok(modules.length >= 1);
   assert.ok(flows.length >= 1);
-  const config = resolveConfig({ model: 'provider/model', maxModelPagesPerRun: 2 });
+  const config = resolveConfig({ outputDir: 'docs/repo-wiki', model: 'provider/model', maxModelPagesPerRun: 2 });
   const plan = buildPagePlan({
     snapshot,
     facts,
@@ -165,7 +165,7 @@ test('首次计划（模型启用 + 小预算）：页数上限与 deferred、�
 
 test('增量复用、手改跳过/显式覆盖、全量重建与非受管同名文件保护', async () => {
   const { snapshot, facts, factsDigest } = await snapshotOf(sampleFiles());
-  const config = resolveConfig({ model: 'provider/model', maxModelPagesPerRun: 24 });
+  const config = resolveConfig({ outputDir: 'docs/repo-wiki', model: 'provider/model', maxModelPagesPerRun: 24 });
   const firstPlan = buildPagePlan({
     snapshot,
     facts,
@@ -321,7 +321,7 @@ test('增量复用、手改跳过/显式覆盖、全量重建与非受管同名�
 
 test('模型留空保留既有叙述页（model-disabled，不删除旧条目）', async () => {
   const { snapshot, facts, factsDigest } = await snapshotOf(sampleFiles());
-  const modelConfig = resolveConfig({ model: 'provider/model', maxModelPagesPerRun: 24 });
+  const modelConfig = resolveConfig({ outputDir: 'docs/repo-wiki', model: 'provider/model', maxModelPagesPerRun: 24 });
   const firstPlan = buildPagePlan({
     snapshot,
     facts,
@@ -339,7 +339,7 @@ test('模型留空保留既有叙述页（model-disabled，不删除旧条目）
   assert.ok(narrativeEntries.length >= 2);
   const existing = outputsFromManifest(manifest);
 
-  const offlineConfig = resolveConfig({ model: '', maxModelPagesPerRun: 24 });
+  const offlineConfig = resolveConfig({ outputDir: 'docs/repo-wiki', model: '', maxModelPagesPerRun: 24 });
   const plan = buildPagePlan({
     snapshot,
     facts,
@@ -377,7 +377,7 @@ test('模型留空保留既有叙述页（model-disabled，不删除旧条目）
 test('模型启用时被移除模块进入 deletions，旧叙述页不再写入 manifest；预算 deferred 保留旧条目', async () => {
   const files = sampleFiles();
   const { snapshot, facts, factsDigest } = await snapshotOf(files);
-  const config = resolveConfig({ model: 'provider/model', maxModelPagesPerRun: 24 });
+  const config = resolveConfig({ outputDir: 'docs/repo-wiki', model: 'provider/model', maxModelPagesPerRun: 24 });
   const firstPlan = buildPagePlan({
     snapshot,
     facts,
@@ -444,7 +444,7 @@ test('模型启用时被移除模块进入 deletions，旧叙述页不再写入 
       .map((p) => (p.kind === 'narrative' ? { ...p, factsDigest: '0'.repeat(64) } : p)),
   };
   const staleExisting = outputsFromManifest(staleManifest);
-  const lowBudget = resolveConfig({ model: 'provider/model', maxModelPagesPerRun: 1 });
+  const lowBudget = resolveConfig({ outputDir: 'docs/repo-wiki', model: 'provider/model', maxModelPagesPerRun: 1 });
   const deferredPlan = buildPagePlan({
     snapshot,
     facts,
@@ -478,12 +478,12 @@ test('模型启用时被移除模块进入 deletions，旧叙述页不再写入 
 
 test('collectCandidateFiles：含事实页、模型启用时的叙述页与旧清单文件；summarizePlan 计数一致', async () => {
   const { snapshot, facts, factsDigest } = await snapshotOf(sampleFiles());
-  const config = resolveConfig({ model: 'provider/model' });
+  const config = resolveConfig({ outputDir: 'docs/repo-wiki', model: 'provider/model' });
   const emptyCandidates = collectCandidateFiles({
     snapshot,
     facts,
     factsDigest,
-    config: resolveConfig({ model: '' }),
+    config: resolveConfig({ outputDir: 'docs/repo-wiki', model: '' }),
     manifestResult: { status: 'ok', manifest: { schemaVersion: 1, generator: { pluginId: 'repo-wiki', pluginVersion: '0.1.0', templateVersion: 1, promptVersion: 1 }, lastAppliedAt: null, lastModel: null, pages: [{ id: 'architecture', file: 'architecture.md', title: '架构总览', kind: 'narrative', generatedBy: 'model', model: 'provider/model', templateVersion: 1, generatedAt: '2026-12-26T00:00:00.000Z', contentHash: 'a'.repeat(64), bytes: 1, sources: [], sourceSetDigest: null, factsDigest: null }] } },
     projectName: 'demo-repo',
   });

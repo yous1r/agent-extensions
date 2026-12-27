@@ -32,7 +32,8 @@ const TEST_HOOK =
 const DEFAULT_CONFIG_UI = {
   model: '',
   thinkingLevel: '',
-  outputDir: 'docs/repo-wiki',
+  outputDir: '.qoder/repowiki/zh',
+  autoUpdate: false,
   maxModelPagesPerRun: 24,
   pageTimeoutMs: 90000,
   maxInputBytesPerPage: 131072,
@@ -59,6 +60,16 @@ const PANEL_CSS = `
 .repo-wiki-nav-item{display:flex;align-items:center;gap:6px;width:100%;text-align:left;background:transparent;border:1px solid transparent;color:var(--text,#e4e4e8);border-radius:var(--radius-sm,6px);padding:4px 6px;cursor:pointer;font:inherit}
 .repo-wiki-nav-item:hover{background:var(--bg-hover,#26262b)}
 .repo-wiki-nav-item.selected{background:var(--bg-active,#2c2c33);border-color:var(--border-strong,#4a4a50);color:var(--text-strong,#fff)}
+.repo-wiki-nav-item.nav-depth-0{padding-left:6px}
+.repo-wiki-nav-item.nav-depth-1{padding-left:18px}
+.repo-wiki-nav-item.nav-depth-2{padding-left:30px}
+.repo-wiki-nav-item.nav-depth-3{padding-left:42px}
+.repo-wiki-nav-item.nav-depth-4{padding-left:54px}
+.repo-wiki-nav-item.nav-depth-5{padding-left:66px}
+.repo-wiki-article blockquote.repo-wiki-cite{background:var(--bg-elev,#1a1a1d);border-left:3px solid var(--accent-border,#2d4a6b);padding:4px 10px;border-radius:var(--radius-sm,6px)}
+.repo-wiki-article blockquote.repo-wiki-cite p{margin:0.25em 0}
+.repo-wiki-article blockquote.repo-wiki-cite ul{margin:0.2em 0}
+.repo-wiki-article a.repo-wiki-source-link{cursor:pointer}
 .repo-wiki-nav-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .repo-wiki-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--text-faint,#6a6a72)}
 .repo-wiki-dot.fresh{background:var(--ok,#4cc38a)}
@@ -151,7 +162,23 @@ function sourceRefPath(raw) {
 function classifyLink(raw) {
   const url = String(raw ?? '').trim();
   if (url === '' || /[\x00-\x1f\x7f]/.test(url)) return { kind: 'unsafe' };
-  if (/^(?:javascript|data|vbscript|file|blob):/i.test(url)) return { kind: 'unsafe' };
+  if (/^file:\/\//i.test(url)) {
+    const rest = url.replace(/^file:\/\//i, '');
+    const hashIdx = rest.indexOf('#');
+    const rawFile = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+    const anchor = hashIdx >= 0 ? rest.slice(hashIdx + 1) : '';
+    let decoded;
+    try {
+      decoded = decodeURIComponent(rawFile);
+    } catch {
+      decoded = rawFile;
+    }
+    if (decoded === '' || decoded.startsWith('/') || decoded.startsWith('\\') || decoded.includes('..') || /^[A-Za-z]:/.test(decoded)) {
+      return { kind: 'unsafe' };
+    }
+    return { kind: 'source', file: decoded, hash: anchor };
+  }
+  if (/^(?:javascript|data|vbscript|blob):/i.test(url)) return { kind: 'unsafe' };
   if (url.startsWith('//')) return { kind: 'unsafe' };
   if (/^https?:\/\//i.test(url)) return { kind: 'external', href: url };
   if (/^mailto:/i.test(url)) return { kind: 'external', href: url };
@@ -235,6 +262,28 @@ function parseInline(text, opts) {
               label,
             ),
           );
+        } else if (cls.kind === 'source') {
+          out.push(
+            h(
+              'a',
+              {
+                href: '#',
+                class: 'repo-wiki-source-link',
+                title: `查看源码片段：${cls.file}${cls.hash ? ` #${cls.hash}` : ''}`,
+                onClick: (event) => {
+                  event?.preventDefault?.();
+                  opts.onSourceRef?.(cls.file);
+                },
+                onKeyDown: (event) => {
+                  if (event?.key === 'Enter' || event?.key === ' ') {
+                    event?.preventDefault?.();
+                    opts.onSourceRef?.(cls.file);
+                  }
+                },
+              },
+              label,
+            ),
+          );
         } else {
           out.push(label);
         }
@@ -277,6 +326,35 @@ function renderMarkdownSafe(markdown, opts = {}) {
     const trimmed = line.trim();
     if (trimmed === '') {
       i += 1;
+      continue;
+    }
+    // RepoWiki <cite> 引用块（受控渲染为引用区块，不创建原始 HTML 元素）
+    if (trimmed === '<cite>') {
+      const citeLines = [];
+      i += 1;
+      while (i < lines.length && lines[i].trim() !== '</cite>') {
+        citeLines.push(lines[i].trim());
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const citeChildren = [];
+      let bulletItems = [];
+      const flushBullets = () => {
+        if (bulletItems.length > 0) {
+          citeChildren.push(hh('ul', { class: 'repo-wiki-cite-list' }, bulletItems.map((item) => hh('li', {}, parseInline(item, inlineOpts)))));
+          bulletItems = [];
+        }
+      };
+      for (const cl of citeLines) {
+        if (cl.startsWith('- ')) {
+          bulletItems.push(cl.slice(2));
+        } else if (cl !== '') {
+          flushBullets();
+          citeChildren.push(hh('p', {}, parseInline(cl, inlineOpts)));
+        }
+      }
+      flushBullets();
+      nodes.push(hh('blockquote', { class: 'repo-wiki-cite' }, ...citeChildren));
       continue;
     }
     // 围栏代码块
@@ -426,6 +504,47 @@ function joinProjectPath(projectPath, rel) {
   return `${base}/${suffix}`;
 }
 
+function orderNavHierarchy(pages) {
+  const hasHierarchy = pages.some((p) => p.parentId !== null && p.parentId !== undefined) ||
+    pages.some((p) => Number.isInteger(p.depth) && p.depth > 0);
+  if (!hasHierarchy) {
+    return [...pages].sort((a, b) => pageRank(a.id, a.kind) - pageRank(b.id, b.kind) || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  }
+  const byId = new Map(pages.map((p) => [p.id, p]));
+  const childrenMap = new Map();
+  const roots = [];
+  for (const p of pages) {
+    if (p.parentId && byId.has(p.parentId) && p.parentId !== p.id) {
+      const list = childrenMap.get(p.parentId) ?? [];
+      list.push(p);
+      childrenMap.set(p.parentId, list);
+    } else {
+      roots.push(p);
+    }
+  }
+  const cmp = (a, b) => {
+    const ao = Number.isFinite(a.order) ? a.order : null;
+    const bo = Number.isFinite(b.order) ? b.order : null;
+    if (ao !== null && bo !== null && ao !== bo) return ao - bo;
+    if (ao !== null && bo === null) return -1;
+    if (ao === null && bo !== null) return 1;
+    return 0;
+  };
+  const out = [];
+  const seen = new Set();
+  const visit = (p, depth) => {
+    if (seen.has(p.id)) return;
+    seen.add(p.id);
+    out.push({ ...p, navDepth: depth });
+    const kids = [...(childrenMap.get(p.id) ?? [])].sort(cmp);
+    for (const k of kids) visit(k, depth + 1);
+  };
+  roots.sort(cmp);
+  for (const r of roots) visit(r, 0);
+  for (const p of pages) if (!seen.has(p.id)) visit(p, 0);
+  return out;
+}
+
 function pageRank(id, kind) {
   const fixed = ['index', 'overview', 'tech-stack', 'structure', 'onboarding', 'files', 'architecture'];
   const idx = fixed.indexOf(id);
@@ -439,6 +558,7 @@ function pageRank(id, kind) {
 function statusTextOf(status) {
   if (!status) return '检测中';
   if (status.configError) return '配置有误';
+  if (status.imported === true && status.manifestStatus === 'missing') return '待建立基线';
   if (status.freshness === 'not-generated') return '未生成';
   if (status.freshness === 'unknown') return '判断不可用';
   if (status.freshness === 'fresh') return '最新';
@@ -550,6 +670,8 @@ function createPanelController(props, panelVisibleAccessor) {
   let docListener = null;
   let contentCache = {};
   let previewCache = {};
+  let jobsSynced = false;
+  let autoAttemptKey = null;
   const terminalHandled = new Set();
 
   const win = typeof window !== 'undefined' ? window : globalThis;
@@ -632,6 +754,8 @@ function createPanelController(props, panelVisibleAccessor) {
     setPreviewContent(null);
     contentCache = {};
     previewCache = {};
+    jobsSynced = false;
+    autoAttemptKey = null;
     setSearchQuery('');
     setSourceView(null);
     setConfirmModal(null);
@@ -644,6 +768,7 @@ function createPanelController(props, panelVisibleAccessor) {
       if (disposed || gen !== contextGen || !res || typeof res !== 'object') return;
       const values = res.values && typeof res.values === 'object' ? res.values : {};
       setPluginConfig({ ...DEFAULT_CONFIG_UI, ...values });
+      void maybeAutoUpdate(gen, currentContext());
     } catch {
       // 配置读取失败保留默认值；状态查询仍会给出配置摘要
     }
@@ -664,6 +789,7 @@ function createPanelController(props, panelVisibleAccessor) {
       if (disposed || gen !== contextGen || seq !== jobsSeq) return;
       const list = Array.isArray(res?.jobs) ? res.jobs : [];
       setJobs(list);
+      jobsSynced = true;
       const active = list.find((j) => j && (j.status === 'queued' || j.status === 'running'));
       if (active) {
         setActiveJobId(active.jobId);
@@ -676,6 +802,7 @@ function createPanelController(props, panelVisibleAccessor) {
           const still = list.find((j) => j.jobId === current.jobId);
           if (still === undefined || still.stagedAvailable !== true) setPreviewJob(null);
         }
+        void maybeAutoUpdate(gen, ctx);
         return;
       }
       try {
@@ -686,6 +813,7 @@ function createPanelController(props, panelVisibleAccessor) {
       } catch {
         // 详情获取失败保留旧预览状态
       }
+      void maybeAutoUpdate(gen, ctx);
     } catch (err) {
       if (disposed || gen !== contextGen || seq !== jobsSeq) return;
       setJobError(errMessageOf(err));
@@ -701,11 +829,14 @@ function createPanelController(props, panelVisibleAccessor) {
         : [],
     );
     const previewResultPages = new Map(
-      (preview?.result?.pages || []).filter((p) => p && p.id).map((p) => [p.id, p]),
+      (preview?.result?.pages || [])
+        .filter((p) => p && p.id && p.kind !== 'artifact' && p.file !== 'meta/repowiki-metadata.json')
+        .map((p) => [p.id, p]),
     );
     const map = new Map();
     const statusPages = Array.isArray(st?.pages) ? st.pages : [];
     for (const page of statusPages) {
+      if (!page || !page.id || page.kind === 'artifact' || page.file === 'meta/repowiki-metadata.json') continue;
       const prev = previewResultPages.get(page.id);
       const previewAvailable = stagedFiles.has(page.file) && prev && (prev.action === 'create' || prev.action === 'update');
       map.set(page.id, {
@@ -718,6 +849,10 @@ function createPanelController(props, panelVisibleAccessor) {
         status: page.status,
         path: page.path,
         updatedAt: page.updatedAt,
+        description: page.description ?? '',
+        parentId: page.parentId ?? prev?.parentId ?? null,
+        depth: Number.isInteger(page.depth) ? page.depth : (Number.isInteger(prev?.depth) ? prev.depth : 0),
+        order: Number.isInteger(page.order) ? page.order : (Number.isInteger(prev?.order) ? prev.order : null),
         previewAvailable: Boolean(previewAvailable),
         previewAction: prev?.action,
         isPreviewOnly: false,
@@ -736,14 +871,17 @@ function createPanelController(props, panelVisibleAccessor) {
         status: null,
         path: null,
         updatedAt: null,
+        description: prev.description ?? '',
+        parentId: prev.parentId ?? null,
+        depth: Number.isInteger(prev.depth) ? prev.depth : 0,
+        order: Number.isInteger(prev.order) ? prev.order : null,
         previewAvailable: true,
         previewAction: prev.action,
         isPreviewOnly: true,
       });
     }
     const pages = [...map.values()];
-    pages.sort((a, b) => pageRank(a.id, a.kind) - pageRank(b.id, b.kind) || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
-    return pages;
+    return orderNavHierarchy(pages);
   }
 
   function navPages() {
@@ -988,18 +1126,29 @@ function createPanelController(props, panelVisibleAccessor) {
     }
     // generate
     if (snapshot.status === 'succeeded') {
-      const staged = snapshot.staged && snapshot.staged.available && Array.isArray(snapshot.staged.files)
-        ? snapshot.staged.files.some((f) => String(f.path || '').endsWith('.md'))
-        : false;
+      const stagedPaths = snapshot.staged && snapshot.staged.available && Array.isArray(snapshot.staged.files)
+        ? snapshot.staged.files.map((f) => String(f.path || ''))
+        : [];
+      const stagedMarker = stagedPaths.some((p) => p === '_preview.json' || p.endsWith('.md') || p === 'meta/repowiki-metadata.json');
+      const result = snapshot.result && typeof snapshot.result === 'object' ? snapshot.result : {};
+      const summary = result.summary && typeof result.summary === 'object' ? result.summary : {};
+      const manifestOnly = stagedPaths.includes('manifest.json') &&
+        (result.manifestChanged === true || (summary.create ?? 0) > 0 || (summary.update ?? 0) > 0 || (summary.delete ?? 0) > 0);
+      const staged = stagedMarker || manifestOnly;
       if (staged) {
         setPreviewJob(snapshot);
         setViewMode('preview');
         setJobError('');
-        const changed = (snapshot.result?.pages || []).find((p) => p.action === 'create' || p.action === 'update');
+        const changed = (snapshot.result?.pages || []).find((p) => (p.action === 'create' || p.action === 'update') && p.kind !== 'artifact');
         if (changed && changed.id) setSelectedPageId(changed.id);
       } else {
         setJobError('');
-        showToast('已是最新，无需应用');
+        const modelDisabledCount = Number(summary.modelDisabled ?? 0);
+        if (modelDisabledCount > 0) {
+          showToast(`${modelDisabledCount} 个过期主题需配置叙述生成模型后才能更新，已保留旧页`);
+        } else {
+          showToast('已是最新，无需应用');
+        }
       }
     } else if (snapshot.status === 'cancelled' || snapshot.status === 'interrupted') {
       setJobError(snapshot.status === 'cancelled' ? '生成已取消' : '生成已中断');
@@ -1038,6 +1187,7 @@ function createPanelController(props, panelVisibleAccessor) {
         const preferred = ['index', 'overview'].find((x) => navIds.has(x)) ?? ordered[0];
         if (preferred) setSelectedPageId(preferred);
       }
+      void maybeAutoUpdate(gen, ctx);
     } catch (err) {
       if (disposed || gen !== contextGen || seq !== statusSeq) return;
       setStatusLoading(false);
@@ -1051,6 +1201,33 @@ function createPanelController(props, panelVisibleAccessor) {
     const gen = contextGen;
     if (ctx.projectPath === '') return;
     await Promise.allSettled([loadConfig(gen), refreshStatus(gen, ctx), refreshJobs(gen, ctx)]);
+  }
+
+  function maybeAutoUpdate(gen, ctx) {
+    if (disposed || gen !== contextGen) return;
+    if (pluginConfig().autoUpdate !== true) return;
+    if (!isVisible()) return;
+    if (jobsSynced !== true) return;
+    if (activeJobId() !== null || submitting()) return;
+    if (previewJob() !== null) return;
+    if (ctx.projectPath === '') return;
+    const st = status();
+    if (!st || st.configError || statusError()) return;
+    const importedBaseline = st.imported === true && st.manifestStatus === 'missing';
+    const needsUpdate = importedBaseline || st.freshness === 'stale' || st.freshness === 'not-generated';
+    if (!needsUpdate) return;
+    const key = [
+      ctx.key,
+      st.freshness ?? '',
+      st.generatedAt ?? '',
+      st.manifestStatus ?? '',
+      Array.isArray(st.stalePages) ? st.stalePages.join(',') : '',
+      st.modelDisabled === true ? '1' : '0',
+    ].join('|');
+    if (autoAttemptKey === key) return;
+    autoAttemptKey = key;
+    showToast('检测到代码或 Wiki 状态变化，正在自动准备增量更新预览…');
+    void startJob('generate', { mode: 'incremental' });
   }
 
   function openConfirm(modal) {
@@ -1519,6 +1696,7 @@ function iconButton({ icon, title, label, onClick, disabled = false, active = fa
 function statusBadgeClass(status) {
   if (!status) return '';
   if (status.configError) return 'error';
+  if (status.imported === true && status.manifestStatus === 'missing') return 'stale';
   if (status.freshness === 'fresh') return 'fresh';
   if (status.freshness === 'stale') return 'stale';
   if (status.freshness === 'not-generated') return '';
@@ -1620,7 +1798,13 @@ function renderNotices(c) {
     );
   }
   const st = c.status();
-  if (st && st.freshness === 'unknown' && !statusError) {
+  if (st && st.imported === true && st.manifestStatus === 'missing' && !statusError) {
+    nodes.push(
+      h('div', { class: 'repo-wiki-banner info', role: 'status' },
+        h('span', { class: 'repo-wiki-banner-text' },
+          '检测到已有 RepoWiki 产出（尚未建立增量基线）：生成预览可接管已有主题页并持续增量更新，应用前不会改动文件。')),
+    );
+  } else if (st && st.freshness === 'unknown' && !statusError) {
     const warnings = Array.isArray(st.warnings) ? st.warnings.join('、') : '';
     nodes.push(
       h('div', { class: 'repo-wiki-banner warn', role: 'status' },
@@ -1743,6 +1927,8 @@ function renderNavItems(c) {
   const selected = c.selectedNavEntry();
   const items = pages.map((page) => {
     const isSelected = selected && selected.id === page.id;
+    const navDepth = Math.min(5, Math.max(0, Number.isFinite(page.navDepth) ? page.navDepth : (Number.isFinite(page.depth) ? page.depth : 0)));
+    const depthClass = `nav-depth-${navDepth}`;
     const dotStatus = page.previewAvailable && c.viewMode() === 'preview'
       ? `preview-action-${page.previewAction || 'update'}`
       : page.status || 'unknown';
@@ -1753,7 +1939,7 @@ function renderNavItems(c) {
       'button',
       {
         type: 'button',
-        class: `repo-wiki-nav-item${isSelected ? ' selected' : ''}`,
+        class: `repo-wiki-nav-item ${depthClass}${isSelected ? ' selected' : ''}`,
         title: `${page.title}（${page.file}）${statusTitle ? ` · ${statusTitle}` : ''}`,
         'aria-current': isSelected ? 'page' : undefined,
         onClick: () => c.selectPage(page.id),
@@ -1816,7 +2002,11 @@ function renderMainHead(c, page) {
     : pageStatusLabel(page.status);
   if (pageStatus) meta.push(pageStatus);
   if (page.updatedAt) meta.push(`更新于 ${page.updatedAt}`);
-  if (page.generatedBy) meta.push(page.generatedBy === 'model' ? `模型：${page.model || '未知'}` : '静态事实层');
+  if (page.generatedBy) {
+    if (page.generatedBy === 'model') meta.push(`模型：${page.model || '未知'}`);
+    else if (page.generatedBy === 'imported') meta.push('RepoWiki 导入');
+    else meta.push('静态事实层');
+  }
   if (search) meta.push(`当前页匹配 ${matchCount} 处`);
   const toggles = [];
   if (canPreview) {

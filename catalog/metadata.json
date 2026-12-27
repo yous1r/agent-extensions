@@ -50,8 +50,8 @@
     "repo-wiki": {
       "name": "仓库 Wiki",
       "nameEn": "Repo Wiki",
-      "description": "将代码仓库自动整理为架构、技术栈与知识文件（Repo Wiki）：静态事实层 + 可选模型叙述层，暂存预览后一键应用写入，并以专用卡片按项目浏览。",
-      "descriptionEn": "Automatically organizes a repository into architecture, tech-stack and knowledge Markdown files with static facts, optional model narrative, staged preview and apply, and a dedicated project card.",
+      "description": "将代码仓库自动整理为与 RepoWiki 兼容的知识库（默认 .qoder/repowiki/zh）：导入已有主题目录或从代码派生，随源码变化增量更新主题页与元数据，暂存预览后确认写入，并以专用卡片按项目浏览。",
+      "descriptionEn": "Organizes a repository into a RepoWiki-compatible knowledge tree (default .qoder/repowiki/zh): imports existing topic catalogs or derives them from code, incrementally updates topic pages and metadata as source changes, and stages previews for confirmed apply in a dedicated project card.",
       "tags": [
         "wiki",
         "documentation",

@@ -2,9 +2,9 @@
   "id": "repo-wiki",
   "kind": "service",
   "apiVersion": 1,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": "仓库 Wiki",
-  "description": "将代码仓库自动整理为架构、技术栈与知识文件（Repo Wiki）：静态事实层 + 可选模型叙述层，暂存预览后一键应用写入，并以专用卡片按项目浏览。",
+  "description": "将代码仓库自动整理为与 RepoWiki 兼容的知识库（默认 .qoder/repowiki/zh）：导入已有主题目录或从代码派生，随源码变化增量更新主题页与元数据，暂存预览后确认写入，并以专用卡片按项目浏览。",
   "entry": "index.mjs",
   "permissions": ["fs:read", "fs:write", "git"],
   "compatibility": {
@@ -45,10 +45,16 @@
       },
       "outputDir": {
         "type": "string",
-        "default": "docs/repo-wiki",
+        "default": ".qoder/repowiki/zh",
         "maxLength": 256,
         "label": "知识文件输出目录",
-        "description": "相对项目根目录的安全路径（拒绝绝对路径、..、.git/node_modules/.wb-data 等保护目录与符号链接逃逸）。"
+        "description": "相对项目根目录的安全路径；以 repowiki/zh 结尾（默认 .qoder/repowiki/zh）使用 RepoWiki 主题目录与元数据格式，其它自定义目录（如 docs/repo-wiki）沿用旧版平面布局。"
+      },
+      "autoUpdate": {
+        "type": "boolean",
+        "default": false,
+        "label": "可见时自动准备更新预览",
+        "description": "仓库 Wiki 卡片可见时，发现源码变化或已有 RepoWiki 产出尚未建立基线，自动生成增量暂存预览；应用写入仍需确认。若已配置模型，生成会消耗模型用量。"
       },
       "maxModelPagesPerRun": {
         "type": "number",

@@ -1,0 +1,504 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createFakeProject } from './helpers.mjs';
+import {
+  applyPreview,
+  flowFiles,
+  generatePreview,
+  makeServices,
+  parseWikiManifest,
+  queryStatus,
+} from './flow.mjs';
+import {
+  directorySourceRef,
+  expandTopicSources,
+  headingAnchor,
+  parseTopicCatalog,
+  readTopicCatalog,
+  renderRepoWikiMetadata,
+  wrapRepoWikiMarkdown,
+} from '../lib/repowiki.mjs';
+import { scanProject } from '../lib/scan.mjs';
+import { computeFactsDigest, extractFacts } from '../lib/facts.mjs';
+import { REPOWIKI_META_FILE } from '../lib/paths.mjs';
+
+const RW_DIR = '.qoder/repowiki/zh';
+const TS = '2026-12-27T07:32:47Z';
+
+function rwConfig(extra = {}) {
+  return { model: '', outputDir: RW_DIR, ...extra };
+}
+
+function importedFixture() {
+  const meta = {
+    wiki_repo: {
+      id: 'repo-uuid-test',
+      name: 'demo-repo',
+      progress_status: 'completed',
+      wiki_present_status: 'COMPLETED',
+      gmt_create: TS,
+      gmt_modified: TS,
+      extend_info: '{"language":"zh","active":true}',
+    },
+    wiki_catalogs: [
+      {
+        id: 'cat-root', repo_id: 'repo-uuid-test', name: '项目概览', description: 'project-overview',
+        prompt: '提示词', progress_status: 'completed',
+        dependent_files: 'package.json,src/index.ts,src/',
+        gmt_create: TS, gmt_modified: TS,
+        kk_dependent_files: ['package.json', 'src/index.ts', 'src/'],
+      },
+      {
+        id: 'cat-child', repo_id: 'repo-uuid-test', name: '入口模块', description: 'entry-module',
+        prompt: '', progress_status: 'completed',
+        dependent_files: 'src/index.ts',
+        gmt_create: TS, gmt_modified: TS,
+        parent_id: 'cat-root', layer_level: 1,
+        kk_dependent_files: ['src/index.ts'],
+      },
+      {
+        id: 'cat-leaf', repo_id: 'repo-uuid-test', name: '快速开始', description: 'quick-start',
+        prompt: '', progress_status: 'completed',
+        dependent_files: 'package.json',
+        gmt_create: TS, gmt_modified: TS,
+        order: 2,
+        kk_dependent_files: ['package.json'],
+      },
+    ],
+    wiki_items: [
+      {
+        id: 'cat-root', catalog_id: 'cat-root', title: '项目概览', description: 'project-overview',
+        extend: '{}', progress_status: 'completed', repo_id: 'repo-uuid-test', reference_count: 0,
+        gmt_create: TS, gmt_modified: TS,
+      },
+      {
+        id: 'cat-child', catalog_id: 'cat-child', title: '入口模块', description: 'entry-module',
+        extend: '{}', progress_status: 'completed', repo_id: 'repo-uuid-test', reference_count: 0,
+        gmt_create: TS, gmt_modified: TS,
+      },
+      {
+        id: 'cat-leaf', catalog_id: 'cat-leaf', title: '快速开始', description: 'quick-start',
+        extend: '{}', progress_status: 'completed', repo_id: 'repo-uuid-test', reference_count: 0,
+        gmt_create: TS, gmt_modified: TS,
+      },
+    ],
+    knowledge_relations: [
+      {
+        id: 1, source_id: 'cat-root', target_id: 'cat-child', source_type: 'WIKI_ITEM', target_type: 'WIKI_ITEM',
+        relationship_type: 'PARENT_CHILD', gmt_create: TS, gmt_modified: TS,
+      },
+    ],
+  };
+  const metaText = `${JSON.stringify(meta, null, 2)}\n`;
+  const files = {
+    ...flowFiles(),
+    [`${RW_DIR}/meta/repowiki-metadata.json`]: metaText,
+    [`${RW_DIR}/content/项目概览/项目概览.md`]: '# 项目概览\n\n## 引言\n\n已有根主题内容。\n',
+    [`${RW_DIR}/content/项目概览/入口模块.md`]: '# 入口模块\n\n## 引言\n\n已有子主题内容。\n',
+    [`${RW_DIR}/content/快速开始.md`]: '# 快速开始\n\n## 引言\n\n已有快速开始内容。\n',
+  };
+  return { files, meta, metaText };
+}
+
+function repoWikiModelResponse(req) {
+  const title = /# 页面：(.+)/.exec(req.prompt)?.[1] ?? '页面';
+  return {
+    text: `# ${title}\n\n## 引言\n\n这是模型生成的 ${title}。\n\n**章节来源**\n- [src/index.ts:1-2](file://src/index.ts#L1-L2)\n`,
+    usage: { inputTokens: 10, outputTokens: 5 },
+    actualModel: 'provider/model',
+  };
+}
+
+test('RepoWiki 路径与主题目录：层级目录布局、中文主题名、目录依赖展开与非法目录拒绝', () => {
+  const raw = {
+    wiki_catalogs: [
+      { id: 'root', name: '项目概览', description: 'root', kk_dependent_files: ['src/index.ts', 'src/'] },
+      { id: 'parent', name: '详细组件分析', parent_id: 'root', description: 'parent', kk_dependent_files: ['src/index.ts'] },
+      { id: 'nested', name: '嵌套主题', parent_id: 'parent', description: 'nested', kk_dependent_files: ['package.json'] },
+      { id: 'leaf', name: '叶子主题', parent_id: 'nested', description: 'leaf', kk_dependent_files: ['README.md'] },
+      { id: 'top-leaf', name: '快速开始指南', description: 'top', kk_dependent_files: ['package.json'] },
+    ],
+  };
+  const topics = parseTopicCatalog(raw, RW_DIR);
+  assert.ok(topics);
+  const byId = new Map(topics.map((t) => [t.catalogId, t]));
+  assert.equal(byId.get('root').file, 'content/项目概览/项目概览.md');
+  assert.equal(byId.get('parent').file, 'content/项目概览/详细组件分析/详细组件分析.md');
+  assert.equal(byId.get('nested').file, 'content/项目概览/详细组件分析/嵌套主题/嵌套主题.md');
+  assert.equal(byId.get('leaf').file, 'content/项目概览/详细组件分析/嵌套主题/叶子主题.md');
+  assert.equal(byId.get('top-leaf').file, 'content/快速开始指南.md');
+  assert.equal(byId.get('nested').parentId, 'topic:parent');
+  assert.equal(byId.get('nested').depth, 2);
+  assert.equal(byId.get('root').sourceSpecs.some((s) => s.path === 'src' && s.isDir === true), true);
+
+  // 非法 catalog：父子环、重复主题文件、缺失父节点、过深层级
+  assert.equal(parseTopicCatalog({ wiki_catalogs: [{ id: 'a', name: 'A', parent_id: 'b' }, { id: 'b', name: 'B', parent_id: 'a' }] }, RW_DIR), null);
+  assert.equal(parseTopicCatalog({ wiki_catalogs: [{ id: 'a', name: '同名' }, { id: 'b', name: '同名' }] }, RW_DIR), null);
+  assert.equal(parseTopicCatalog({ wiki_catalogs: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B', parent_id: 'missing' }] }, RW_DIR), null);
+  assert.equal(parseTopicCatalog({ wiki_catalogs: [] }, RW_DIR), null);
+
+  // 目录依赖展开：包含目录下实际文件与目录摘要源；目录内文件变化会改变摘要
+  const snapshot = {
+    files: [
+      { path: 'src/index.ts' },
+      { path: 'src/utils/math.ts' },
+      { path: 'package.json' },
+    ],
+    entries: [{ path: 'src', type: 'dir' }],
+  };
+  const expanded = expandTopicSources(byId.get('root'), snapshot);
+  assert.deepEqual(expanded.filePaths, ['src/index.ts', 'src/utils/math.ts']);
+  assert.deepEqual(expanded.dirs, ['src']);
+  const digestA = directorySourceRef('src', snapshot);
+  const digestB = directorySourceRef('src', { ...snapshot, files: [...snapshot.files, { path: 'src/new.ts' }] });
+  assert.notEqual(digestA.sha256, digestB.sha256);
+});
+
+test('RepoWiki 页面包装与元数据渲染：cite 引用块/自动目录/重复清理，元数据稳定复用与变更更新', () => {
+  const wrapped = wrapRepoWikiMarkdown({
+    title: '项目概览与核心概念',
+    markdown: [
+      '# 旧标题',
+      '',
+      '<cite>',
+      '**本文引用的文件**',
+      '- [old.ts](file://old.ts)',
+      '</cite>',
+      '',
+      '## 目录',
+      '1. [旧目录](#旧目录)',
+      '',
+      '## 引言',
+      '',
+      '正文内容。',
+      '',
+      '## 附录：Schema 速查表',
+      '',
+      '更多内容。',
+    ].join('\n'),
+    sources: ['package.json', 'src/index.ts'],
+  });
+  assert.ok(wrapped.startsWith('# 项目概览与核心概念\n\n<cite>\n'));
+  assert.match(wrapped, /- \[package\.json\]\(file:\/\/package\.json\)/);
+  assert.match(wrapped, /- \[src\/index\.ts\]\(file:\/\/src\/index\.ts\)/);
+  assert.equal(wrapped.includes('old.ts'), false, '重复 cite 应被清理');
+  assert.equal(wrapped.includes('旧目录'), false, '旧目录应被清理');
+  assert.match(wrapped, /## 目录\n\n1\. \[引言\]\(#引言\)\n2\. \[附录：Schema 速查表\]\(#附录schema-速查表\)/);
+  assert.equal(headingAnchor('附录：插件清单 Schema 速查表'), '附录插件清单-schema-速查表');
+  assert.equal(wrapped.split('# 项目概览与核心概念').length - 1, 1);
+
+  const specs = [
+    { id: 'topic:a', catalogId: 'cat-a', title: '项目概览', description: 'overview', parentId: null, depth: 0, order: 0, sourcePaths: ['package.json'], present: true, action: 'unchanged' },
+    { id: 'topic:b', catalogId: 'cat-b', title: '入口模块', description: 'entry', parentId: 'topic:a', depth: 1, order: 1, sourcePaths: ['src/index.ts'], present: false, action: 'deferred' },
+  ];
+  const raw = {
+    wiki_repo: { id: 'repo-id', name: 'demo', progress_status: 'pending', wiki_present_status: 'GENERATING', extend_info: '{"language":"zh","active":true}', custom_repo_field: 1 },
+    wiki_catalogs: [
+      { id: 'cat-a', repo_id: 'repo-id', name: '项目概览', description: 'overview', prompt: 'p', progress_status: 'completed', dependent_files: 'package.json', gmt_create: TS, gmt_modified: TS, kk_dependent_files: ['package.json'] },
+    ],
+    wiki_items: [],
+    knowledge_relations: [],
+    custom_top_field: { keep: true },
+  };
+  const fresh = renderRepoWikiMetadata({
+    specs, existingRaw: null, existingText: null, origin: 'derived', nowIso: '2026-12-28T00:00:00Z', projectName: 'demo',
+  });
+  const freshObj = JSON.parse(fresh);
+  assert.equal(freshObj.workbench.catalogOrigin, 'derived');
+  assert.equal(freshObj.wiki_catalogs.length, 2);
+  assert.equal(freshObj.wiki_catalogs[0].dependent_files, 'package.json');
+  assert.equal(freshObj.wiki_catalogs[1].progress_status, 'pending');
+  assert.equal(freshObj.wiki_catalogs[1].parent_id, 'cat-a');
+  assert.equal(freshObj.wiki_catalogs[1].layer_level, 1);
+  assert.equal(freshObj.wiki_repo.progress_status, 'pending');
+  assert.equal(freshObj.wiki_repo.wiki_present_status, 'GENERATING');
+  assert.equal(freshObj.knowledge_relations.length, 1);
+  assert.equal(freshObj.knowledge_relations[0].source_id, 'cat-a');
+  assert.equal(freshObj.knowledge_relations[0].target_id, 'cat-b');
+  assert.equal(freshObj.wiki_items.length, 2);
+
+  // 语义未变时复用已有文本（保持字节稳定，不刷新时间戳）
+  const rawBase = {
+    wiki_repo: { id: 'repo-id', name: 'demo', progress_status: 'completed', wiki_present_status: 'COMPLETED', extend_info: '{"language":"zh","active":true}', custom_repo_field: 1, gmt_create: TS, gmt_modified: TS },
+    wiki_catalogs: [
+      { id: 'cat-a', repo_id: 'repo-id', name: '项目概览', description: 'overview', prompt: 'p', progress_status: 'completed', dependent_files: 'package.json', gmt_create: TS, gmt_modified: TS, kk_dependent_files: ['package.json'] },
+    ],
+    wiki_items: [
+      { id: 'cat-a', catalog_id: 'cat-a', title: '项目概览', description: 'overview', extend: '{}', progress_status: 'completed', repo_id: 'repo-id', reference_count: 0, gmt_create: TS, gmt_modified: TS },
+    ],
+    knowledge_relations: [],
+    custom_top_field: { keep: true },
+  };
+  const existingText = `${JSON.stringify(rawBase, null, 2)}\n`;
+  const specsStable = [
+    { id: 'topic:a', catalogId: 'cat-a', title: '项目概览', description: 'overview', parentId: null, depth: 0, sourcePaths: ['package.json'], present: true, action: 'unchanged' },
+  ];
+  const same = renderRepoWikiMetadata({
+    specs: specsStable, existingRaw: rawBase, existingText, origin: 'imported', nowIso: '2030-01-01T00:00:00Z', projectName: 'demo',
+  });
+  assert.equal(same, existingText);
+
+  // 页面更新时刷新该主题与 repo/item 的 gmt_modified，保留已有 id/prompt/扩展字段
+  const changed = JSON.parse(renderRepoWikiMetadata({
+    specs: [{ ...specsStable[0], action: 'update' }], existingRaw: rawBase, existingText, origin: 'imported', nowIso: '2030-01-01T00:00:00Z', projectName: 'demo',
+  }));
+  assert.equal(changed.wiki_catalogs[0].id, 'cat-a');
+  assert.equal(changed.wiki_catalogs[0].prompt, 'p');
+  assert.equal(changed.wiki_catalogs[0].gmt_create, TS);
+  assert.equal(changed.wiki_catalogs[0].gmt_modified, '2030-01-01T00:00:00Z');
+  assert.equal(changed.wiki_repo.gmt_modified, '2030-01-01T00:00:00Z');
+  assert.equal(changed.wiki_repo.custom_repo_field, 1);
+  assert.equal(changed.custom_top_field.keep, true);
+  assert.equal(changed.wiki_catalogs[0].dependent_files, 'package.json');
+  assert.equal('workbench' in changed, false, '导入来源不得添加派生标记');
+});
+
+test('RepoWiki 派生布局：静态主题目录/元数据生成、应用写入与代码变化增量更新（无模型）', async () => {
+  const fake = createFakeProject(flowFiles());
+  const config = rwConfig();
+  const before = await queryStatus({ fake, config });
+  assert.equal(before.generated, false);
+  assert.equal(before.freshness, 'not-generated');
+
+  const gen = await generatePreview({ fake, config, services: makeServices().services });
+  assert.equal(gen.result.summary.create, 7);
+  assert.equal(gen.result.summary.failed, 0);
+  assert.equal(gen.result.repoWiki.origin, 'derived');
+  assert.deepEqual(
+    Object.keys(gen.staged).filter((k) => k.startsWith('content/')).sort(),
+    [
+      'content/快速开始指南.md',
+      'content/技术栈与依赖.md',
+      'content/测试与调试.md',
+      'content/源码文件索引.md',
+      'content/项目概览与核心概念.md',
+      'content/项目结构与模块.md',
+    ],
+  );
+  assert.ok(gen.staged[REPOWIKI_META_FILE]);
+  const meta = JSON.parse(gen.staged[REPOWIKI_META_FILE]);
+  assert.equal(meta.workbench.catalogOrigin, 'derived');
+  assert.deepEqual(meta.wiki_catalogs.map((c) => c.name), ['项目概览与核心概念', '技术栈与依赖', '项目结构与模块', '快速开始指南', '源码文件索引', '测试与调试']);
+  assert.equal(meta.wiki_repo.progress_status, 'completed');
+  assert.equal(meta.wiki_repo.wiki_present_status, 'COMPLETED');
+  assert.equal(meta.wiki_catalogs.every((c) => c.progress_status === 'completed'), true);
+  const overview = gen.staged['content/项目概览与核心概念.md'];
+  assert.ok(overview.startsWith('# 项目概览与核心概念\n\n<cite>\n'));
+  assert.match(overview, /## 目录\n\n1\. \[规模\]\(#规模\)/);
+  assert.ok(gen.staged['content/测试与调试.md'].includes('tests/math.test.ts'));
+
+  const applied = await applyPreview({ fake, config, staged: gen.staged });
+  assert.equal(applied.result.conflicts.length, 0);
+  assert.equal(applied.result.applied.length, 7);
+  assert.equal(fake.files.has(`${RW_DIR}/content/项目概览与核心概念.md`), true);
+  assert.equal(fake.files.has(`${RW_DIR}/meta/repowiki-metadata.json`), true);
+  const manifest = parseWikiManifest(fake, config);
+  assert.equal(manifest.pages.length, 7);
+  const artifact = manifest.pages.find((p) => p.file === REPOWIKI_META_FILE);
+  assert.equal(artifact.kind, 'artifact');
+  assert.equal(artifact.generatedBy, 'static');
+
+  const fresh = await queryStatus({ fake, config });
+  assert.equal(fresh.freshness, 'fresh');
+  assert.equal(fresh.pages.length, 7);
+  assert.equal(
+    fresh.pages.filter((p) => p.kind !== 'artifact').every((p) => Number.isInteger(p.depth) && Number.isInteger(p.order)),
+    true,
+  );
+
+  const gen2 = await generatePreview({ fake, config, services: makeServices().services, jobId: 'job_derived_2' });
+  assert.equal(gen2.result.summary.unchanged, 7);
+  assert.equal(gen2.result.summary.create + gen2.result.summary.update, 0);
+  assert.deepEqual(Object.keys(gen2.staged), []);
+
+  // 代码变化：仅受影响的事实主题更新，其余 unchanged；元数据随更新刷新时间戳
+  fake.setFile('src/utils/math.ts', 'export function add(a, b) { return a + b + 1; }\n');
+  const stale = await queryStatus({ fake, config });
+  assert.equal(stale.freshness, 'stale');
+  const gen3 = await generatePreview({ fake, config, services: makeServices().services, jobId: 'job_derived_3' });
+  const actions = new Map(gen3.result.pages.map((p) => [p.id, p.action]));
+  assert.equal(actions.get('overview'), 'update');
+  assert.equal(actions.get('files'), 'update');
+  assert.equal(actions.get('testing'), 'unchanged');
+  assert.equal(actions.get('onboarding'), 'unchanged');
+  assert.equal(actions.get('repowiki-metadata'), 'update');
+  assert.equal(gen3.result.summary.failed, 0);
+  const applied3 = await applyPreview({ fake, config, staged: gen3.staged });
+  assert.equal(applied3.result.conflicts.length, 0);
+  const fresh3 = await queryStatus({ fake, config });
+  assert.equal(fresh3.freshness, 'fresh');
+});
+
+test('RepoWiki 导入基线：接管已有 .qoder 产出、增量检测、目录依赖与模型更新', async () => {
+  const fixture = importedFixture();
+  const fake = createFakeProject(fixture.files);
+  const config = rwConfig();
+  const before = await queryStatus({ fake, config });
+  assert.equal(before.generated, true);
+  assert.equal(before.imported, true);
+  assert.equal(before.manifestStatus, 'missing');
+  assert.equal(before.freshness, 'unknown');
+  assert.equal(before.pages.length, 3);
+  assert.equal(before.pages.every((p) => p.status === 'fresh'), true);
+  assert.equal(before.pages.find((p) => p.id === 'topic:cat-child').parentId, 'topic:cat-root');
+  assert.equal(before.pages.find((p) => p.id === 'topic:cat-child').depth, 1);
+
+  const gen = await generatePreview({ fake, config, services: makeServices().services });
+  assert.equal(gen.result.summary.unchanged, 4);
+  assert.equal(gen.result.summary.create + gen.result.summary.update, 0);
+  assert.equal(gen.result.summary.skipUserModified, 0);
+  assert.deepEqual(Object.keys(gen.staged).sort(), ['_preview.json', 'manifest.json']);
+  assert.equal(gen.staged[REPOWIKI_META_FILE], undefined, '基线未变更时不重写元数据');
+  assert.equal(gen.result.pages.find((p) => p.id === 'topic:cat-root').generatedBy, 'imported');
+
+  const applied = await applyPreview({ fake, config, staged: gen.staged });
+  assert.equal(applied.result.conflicts.length, 0);
+  const manifest = parseWikiManifest(fake, config);
+  assert.equal(manifest.pages.length, 4);
+  const rootEntry = manifest.pages.find((p) => p.id === 'topic:cat-root');
+  assert.equal(rootEntry.generatedBy, 'imported');
+  assert.equal(rootEntry.generatedBy, 'imported');
+  assert.equal(rootEntry.parentId, undefined);
+  assert.equal(rootEntry.depth, 0);
+  assert.ok(rootEntry.sources.some((s) => s.path === 'src' && s.sha256 && s.bytes === 0), '目录依赖应记录摘要源');
+  assert.ok(rootEntry.sources.some((s) => s.path === 'src/utils/math.ts'));
+  const childEntry = manifest.pages.find((p) => p.id === 'topic:cat-child');
+  assert.equal(childEntry.parentId, 'topic:cat-root');
+  assert.equal(childEntry.depth, 1);
+  assert.equal(childEntry.order, 1);
+  const metaEntry = manifest.pages.find((p) => p.file === REPOWIKI_META_FILE);
+  assert.equal(metaEntry.kind, 'artifact');
+  assert.equal(metaEntry.generatedBy, 'imported');
+  assert.equal(fake.files.get(`${RW_DIR}/meta/repowiki-metadata.json`).text, fixture.metaText, '元数据基线应保持字节一致');
+
+  const fresh = await queryStatus({ fake, config });
+  assert.equal(fresh.freshness, 'fresh');
+  assert.equal(fresh.pages.length, 4);
+
+  // 代码变化：root（含 src/ 目录依赖）与 child 过期，leaf 不受影响
+  fake.setFile('src/index.ts', "import { add } from './utils/math.ts';\nexport const app = add(1, 3);\n");
+  const stale = await queryStatus({ fake, config });
+  assert.equal(stale.freshness, 'stale');
+  const staleTitles = stale.pages.filter((p) => p.status === 'stale').map((p) => p.title).sort();
+  assert.deepEqual(staleTitles, ['入口模块', '项目概览']);
+
+  // 未配置模型：保留旧页并标 model-disabled，不生成页面也不重写元数据
+  const genOff = await generatePreview({ fake, config, services: makeServices().services, jobId: 'job_reg_off' });
+  assert.equal(genOff.result.summary.modelDisabled, 2);
+  assert.equal(genOff.result.summary.unchanged, 2);
+  assert.deepEqual(Object.keys(genOff.staged), []);
+
+  // 配置模型：仅受影响主题调用模型并生成 RepoWiki 格式页面，元数据刷新已更新主题的时间戳
+  const ms = makeServices({ complete: (req) => repoWikiModelResponse(req) });
+  const confModel = rwConfig({ model: 'provider/model', maxModelPagesPerRun: 24 });
+  const genOn = await generatePreview({ fake, config: confModel, services: ms.services, jobId: 'job_reg_on' });
+  assert.equal(genOn.result.modelCallsActual, 2);
+  assert.equal(genOn.result.summary.update, 3);
+  assert.equal(genOn.result.summary.unchanged, 1);
+  assert.equal(ms.requests.length, 2);
+  for (const req of ms.requests) {
+    assert.match(req.system, /RepoWiki/);
+    assert.match(req.prompt, /主题说明：(project-overview|entry-module)/);
+    assert.match(req.prompt, /\n### src\/index\.ts/);
+    assert.match(req.prompt, /1: /, '源码摘录应带行号');
+    assert.match(req.prompt, /不要输出 <cite> 引用块/);
+  }
+  const pageText = genOn.staged['content/项目概览/项目概览.md'];
+  assert.ok(pageText.startsWith('# 项目概览\n\n<cite>\n'));
+  assert.match(pageText, /## 目录\n\n1\. \[引言\]\(#引言\)/);
+  assert.match(pageText, /\*\*章节来源\*\*\n- \[src\/index\.ts:1-2\]\(file:\/\/src\/index\.ts#L1-L2\)/);
+  assert.equal(genOn.staged['content/快速开始.md'], undefined, '未受影响主题不重新生成');
+  const nextMeta = JSON.parse(genOn.staged[REPOWIKI_META_FILE]);
+  const rowRoot = nextMeta.wiki_catalogs.find((c) => c.id === 'cat-root');
+  const rowChild = nextMeta.wiki_catalogs.find((c) => c.id === 'cat-child');
+  const rowLeaf = nextMeta.wiki_catalogs.find((c) => c.id === 'cat-leaf');
+  assert.notEqual(rowRoot.gmt_modified, TS);
+  assert.notEqual(rowChild.gmt_modified, TS);
+  assert.equal(rowLeaf.gmt_modified, TS);
+  assert.equal(rowRoot.gmt_create, TS);
+  assert.equal(rowRoot.prompt, '提示词');
+  assert.equal(rowRoot.kk_dependent_files.includes('src/'), true);
+  assert.notEqual(nextMeta.wiki_repo.gmt_modified, TS);
+
+  const appliedOn = await applyPreview({ fake, config: confModel, staged: genOn.staged });
+  assert.equal(appliedOn.result.conflicts.length, 0);
+  const manifest2 = parseWikiManifest(fake, confModel);
+  const rootUpdated = manifest2.pages.find((p) => p.id === 'topic:cat-root');
+  assert.equal(rootUpdated.generatedBy, 'model');
+  assert.equal(rootUpdated.model, 'provider/model');
+  assert.ok(rootUpdated.sources.some((s) => s.path === 'src'));
+  const freshAfter = await queryStatus({ fake, config: confModel });
+  assert.equal(freshAfter.freshness, 'fresh');
+  assert.equal(freshAfter.pages.filter((p) => p.kind === 'narrative').every((p) => p.generatedBy === 'model' && p.model === 'provider/model'), false);
+  assert.equal(freshAfter.pages.find((p) => p.id === 'topic:cat-root').generatedBy, 'model');
+
+  // 稳定后再跑：全部 unchanged，无暂存
+  const genStable = await generatePreview({ fake, config: confModel, services: makeServices({ complete: (req) => repoWikiModelResponse(req) }).services, jobId: 'job_reg_stable' });
+  assert.equal(genStable.result.summary.unchanged, 4);
+  assert.deepEqual(Object.keys(genStable.staged), []);
+
+  // 手改保护：手动修改 root 页面后，即使依赖变化也跳过；显式 overwriteUserModified 才覆盖
+  fake.setFile(`${RW_DIR}/content/项目概览/项目概览.md`, '# 项目概览\n\n## 手动修改\n\n用户内容。\n');
+  fake.setFile('src/index.ts', "import { add } from './utils/math.ts';\nexport const app = add(1, 4);\n");
+  const ms2 = makeServices({ complete: (req) => repoWikiModelResponse(req) });
+  const genSkip = await generatePreview({ fake, config: confModel, services: ms2.services, jobId: 'job_reg_skip' });
+  const skipRoot = genSkip.result.pages.find((p) => p.id === 'topic:cat-root');
+  assert.equal(skipRoot.action, 'skip-user-modified');
+  assert.equal(genSkip.staged['content/项目概览/项目概览.md'], undefined);
+  assert.ok(genSkip.staged['content/项目概览/入口模块.md']);
+  const ms3 = makeServices({ complete: (req) => repoWikiModelResponse(req) });
+  const genOverwrite = await generatePreview({
+    fake, config: confModel, services: ms3.services, params: { overwriteUserModified: true }, jobId: 'job_reg_ow',
+  });
+  const owRoot = genOverwrite.result.pages.find((p) => p.id === 'topic:cat-root');
+  assert.equal(owRoot.action, 'update');
+  assert.equal(owRoot.overwrite, true);
+  assert.ok(genOverwrite.staged['content/项目概览/项目概览.md']);
+});
+
+test('RepoWiki 导入页：预算 deferred、模型留空保留旧页、结构变化触发根主题模型更新', async () => {
+  const fixture = importedFixture();
+  const fake = createFakeProject(fixture.files);
+  const config = rwConfig();
+  const gen = await generatePreview({ fake, config, services: makeServices().services });
+  await applyPreview({ fake, config, staged: gen.staged });
+
+  // 结构变化：src/ 目录新增文件 → 根目录主题（root）与所有顶层主题按结构变化/目录摘要变化判过期
+  fake.setFile('src/new-module.ts', 'export const n = 1;\n');
+  const stale = await queryStatus({ fake, config });
+  assert.equal(stale.freshness, 'stale');
+  assert.equal(stale.pages.find((p) => p.id === 'topic:cat-root').status, 'stale');
+  assert.equal(stale.pages.find((p) => p.id === 'topic:cat-child').status, 'fresh');
+  assert.equal(stale.pages.find((p) => p.id === 'topic:cat-leaf').status, 'stale', '顶层主题在结构变化时过期');
+
+  const budgetConfig = rwConfig({ model: 'provider/model', maxModelPagesPerRun: 1 });
+  const ms = makeServices({ complete: (req) => repoWikiModelResponse(req) });
+  const genBudget = await generatePreview({ fake, config: budgetConfig, services: ms.services, jobId: 'job_budget' });
+  assert.equal(genBudget.result.modelCallsActual, 1);
+  assert.equal(genBudget.result.summary.deferred, 1);
+  const actions = new Map(genBudget.result.pages.map((p) => [p.id, p.action]));
+  assert.equal(genBudget.result.pages.filter((p) => p.kind === 'narrative' && p.action === 'update').length, 1);
+  assert.equal([...actions.values()].filter((a) => a === 'deferred').length, 1);
+  // 受预算限制：deferred 主题保留旧页/旧条目，不被暂存
+  const appliedBudget = await applyPreview({ fake, config: budgetConfig, staged: genBudget.staged });
+  assert.equal(appliedBudget.result.conflicts.length, 0);
+  const manifest = parseWikiManifest(fake, budgetConfig);
+  const deferredIds = genBudget.result.pages.filter((p) => p.action === 'deferred').map((p) => p.id);
+  assert.equal(deferredIds.length, 1);
+  assert.ok(manifest.pages.some((p) => p.id === deferredIds[0] && p.generatedBy === 'imported' || (p.id === deferredIds[0] && p.generatedBy === 'model')));
+
+  // 模型留空：保留既有模型叙述页，标 model-disabled 不删除
+  const confModel = rwConfig({ model: 'provider/model', maxModelPagesPerRun: 24 });
+  await generatePreview({ fake, config: confModel, services: makeServices({ complete: (req) => repoWikiModelResponse(req) }).services, jobId: 'job_fill1' });
+  const offStatus = await queryStatus({ fake, config: rwConfig() });
+  assert.equal(offStatus.pages.filter((p) => p.kind === 'narrative' && p.status === 'model-disabled').length >= 1, true);
+  // 留空再生成不删除既有主题页
+  const prevManifest = parseWikiManifest(fake, confModel);
+  const prevIds = prevManifest.pages.filter((p) => p.kind === 'narrative').map((p) => p.id).sort();
+  const genOff2 = await generatePreview({ fake, config: rwConfig(), services: makeServices().services, jobId: 'job_off2' });
+  assert.equal(genOff2.result.summary.delete, 0);
+  const draftManifest = JSON.parse(genOff2.staged['manifest.json'] ?? '{}');
+  if (draftManifest.pages) {
+    assert.deepEqual(draftManifest.pages.filter((p) => p.kind === 'narrative').map((p) => p.id).sort(), prevIds);
+  }
+});

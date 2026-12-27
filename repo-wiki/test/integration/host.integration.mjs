@@ -307,3 +307,214 @@ test('repo-wiki 插件：真实 daemon 下 status → generate 预览 → apply 
   const gone = await jsonReq('GET', `/api/plugins/repo-wiki/projects/jobs/${gen2.jobId}/staged?path=overview.md`);
   assert.equal(gone.status, 409);
 });
+
+test('repo-wiki 插件：默认 RepoWiki 布局下 status → generate 预览 → apply → fresh → 源码变化增量更新', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'wb-repo-wiki-rw-'));
+  const root = join(base, 'wb');
+  const project = join(base, 'proj');
+  mkdirSync(root, { recursive: true });
+  mkdirSync(join(project, 'src'), { recursive: true });
+  writeFileSync(
+    join(project, 'package.json'),
+    JSON.stringify({
+      name: 'rw-e2e-demo',
+      version: '1.0.0',
+      main: 'src/index.ts',
+      scripts: { test: 'node --test', build: 'tsc' },
+      dependencies: { express: '^4.18.0' },
+    }),
+  );
+  writeFileSync(join(project, 'src', 'index.ts'), 'export const value = 1;\n');
+  writeFileSync(join(project, 'README.md'), '# RW E2E Demo\n');
+
+  const pluginsDir = join(root, 'plugins');
+  mkdirSync(pluginsDir, { recursive: true });
+  cpSync(pluginRoot, join(pluginsDir, 'repo-wiki'), {
+    recursive: true,
+    filter: (source) => !['.git', 'node_modules', 'test'].includes(basename(source)),
+  });
+
+  const token = 'repo-wiki-rw-e2e-secret';
+  let daemonRef;
+  t.after(async () => {
+    await daemonRef?.close();
+    rmSync(base, { recursive: true, force: true });
+  });
+  const daemon = createDaemon({
+    config: {
+      root,
+      port: 0,
+      token,
+      mode: 'fake',
+      agentDir: join(root, 'pi-agent'),
+      retryAttempts: 0,
+      projectRoots: [project],
+      subagents: false,
+      subagentMaxConcurrent: 50,
+      subagentMaxConcurrentPerSession: 10,
+      contextDigest: { ...DEFAULT_DIGEST_CONFIG, enabled: false },
+    },
+    memory: createMemoryService({ root }),
+    pii: createPiiService({ root: join(root, 'pii') }),
+    checkpoints: createCheckpointService({ root }),
+    plugins: createPluginHost({ dir: pluginsDir }),
+    runtime: await createAgentRuntime({ mode: 'fake' }),
+    webDist: join(root, 'dist'),
+  });
+  daemonRef = daemon;
+  const port = await daemon.listen(0);
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+  async function jsonReq(method, path, body) {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: auth,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    let parsed = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = {};
+    }
+    return { status: res.status, body: parsed, text };
+  }
+  async function queryStatus() {
+    const res = await jsonReq('POST', '/api/plugins/repo-wiki/projects/query', {
+      hostId: 'local',
+      projectPath: project,
+      method: 'status',
+      params: {},
+    });
+    assert.equal(res.status, 200, `status HTTP ${res.status}: ${res.text}`);
+    return res.body.result;
+  }
+  async function submitJob(body) {
+    const res = await jsonReq('POST', '/api/plugins/repo-wiki/projects/jobs', body);
+    assert.equal(res.status, 202, `jobs HTTP ${res.status}: ${res.text}`);
+    return res.body;
+  }
+  async function waitJob(jobId) {
+    const deadline = Date.now() + 8000;
+    for (;;) {
+      const res = await jsonReq('GET', `/api/plugins/repo-wiki/projects/jobs/${jobId}`);
+      assert.equal(res.status, 200);
+      if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(res.body.status)) return res.body;
+      if (Date.now() > deadline) throw new Error(`job timeout: ${JSON.stringify(res.body)}`);
+      await sleep(25);
+    }
+  }
+
+  let ready = false;
+  for (let i = 0; i < 60; i += 1) {
+    const res = await jsonReq('POST', '/api/plugins/repo-wiki/projects/query', {
+      hostId: 'local',
+      projectPath: project,
+      method: 'status',
+      params: {},
+    });
+    if (res.status === 200) {
+      ready = true;
+      assert.equal(res.body.result.freshness, 'not-generated');
+      break;
+    }
+    await sleep(100);
+  }
+  assert.equal(ready, true, 'repo-wiki 服务插件未在超时内激活');
+
+  // 默认配置（未配置模型）走 RepoWiki 派生布局
+  const gen = await submitJob({
+    hostId: 'local',
+    projectPath: project,
+    op: 'generate',
+    params: { mode: 'incremental' },
+    clientRequestId: 'rw-it-gen-1',
+  });
+  const genSnap = await waitJob(gen.jobId);
+  assert.equal(genSnap.status, 'succeeded', JSON.stringify(genSnap.error));
+  assert.equal(genSnap.result.repoWiki.origin, 'derived');
+  assert.ok(genSnap.result.summary.create >= 6);
+  const stagedPaths = genSnap.staged.files.map((f) => f.path);
+  assert.ok(stagedPaths.includes('_preview.json'));
+  assert.ok(stagedPaths.includes('manifest.json'));
+  assert.ok(stagedPaths.includes('meta/repowiki-metadata.json'));
+  assert.ok(stagedPaths.includes('content/项目概览与核心概念.md'));
+  assert.equal(existsSync(join(project, '.qoder', 'repowiki', 'zh')), false);
+
+  const stagedMeta = await fetch(
+    `${baseUrl}/api/plugins/repo-wiki/projects/jobs/${gen.jobId}/staged?path=${encodeURIComponent('meta/repowiki-metadata.json')}`,
+    { headers: { authorization: `Bearer ${token}` } },
+  );
+  assert.equal(stagedMeta.status, 200);
+  const stagedMetaObj = await stagedMeta.json();
+  assert.equal(stagedMetaObj.workbench.catalogOrigin, 'derived');
+  assert.ok(stagedMetaObj.wiki_catalogs.some((c) => c.name === '项目概览与核心概念'));
+  const stagedPage = await fetch(
+    `${baseUrl}/api/plugins/repo-wiki/projects/jobs/${gen.jobId}/staged?path=${encodeURIComponent('content/项目概览与核心概念.md')}`,
+    { headers: { authorization: `Bearer ${token}` } },
+  );
+  assert.equal(stagedPage.status, 200);
+  const stagedPageText = await stagedPage.text();
+  assert.match(stagedPageText, /^# 项目概览与核心概念/);
+  assert.ok(stagedPageText.includes('<cite>'));
+  assert.ok(stagedPageText.includes('## 目录'));
+
+  const apply1 = await submitJob({
+    hostId: 'local',
+    projectPath: project,
+    op: 'apply',
+    params: { previewJobId: gen.jobId },
+    clientRequestId: 'rw-it-apply-1',
+  });
+  const applySnap1 = await waitJob(apply1.jobId);
+  assert.equal(applySnap1.status, 'succeeded', JSON.stringify(applySnap1.error));
+  assert.equal(applySnap1.result.consumed, true);
+  assert.equal(applySnap1.result.conflicts.length, 0);
+  const wikiDir = join(project, '.qoder', 'repowiki', 'zh');
+  assert.equal(existsSync(join(wikiDir, 'manifest.json')), true);
+  assert.equal(existsSync(join(wikiDir, 'meta', 'repowiki-metadata.json')), true);
+  assert.equal(existsSync(join(wikiDir, 'content', '项目概览与核心概念.md')), true);
+  const manifest = JSON.parse(readFileSync(join(wikiDir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.pages.some((p) => p.file === 'meta/repowiki-metadata.json' && p.kind === 'artifact'), true);
+  assert.equal(manifest.pages.every((p) => p.kind === 'artifact' || Number.isInteger(p.depth)), true);
+
+  const fresh = await queryStatus();
+  assert.equal(fresh.freshness, 'fresh');
+  assert.ok(fresh.pages.length >= 6);
+  assert.equal(fresh.pages.every((p) => p.status === 'fresh'), true);
+  const navPages = fresh.pages.filter((p) => p.kind !== 'artifact');
+  assert.ok(navPages.some((p) => Number.isInteger(p.depth) && Number.isInteger(p.order)));
+
+  // 源码变化 → stale → 增量生成只更新受影响主题与元数据
+  writeFileSync(join(project, 'src', 'index.ts'), 'export const value = 2;\nexport const extra = 3;\n');
+  const stale = await queryStatus();
+  assert.equal(stale.freshness, 'stale');
+  assert.ok(stale.stalePages.includes('overview'));
+  const gen2 = await submitJob({
+    hostId: 'local',
+    projectPath: project,
+    op: 'generate',
+    params: { mode: 'incremental' },
+    clientRequestId: 'rw-it-gen-2',
+  });
+  const genSnap2 = await waitJob(gen2.jobId);
+  assert.equal(genSnap2.status, 'succeeded', JSON.stringify(genSnap2.error));
+  const pending = genSnap2.staged.files.map((f) => f.path);
+  assert.ok(pending.includes('content/项目概览与核心概念.md'));
+  assert.ok(pending.includes('meta/repowiki-metadata.json'));
+  assert.ok(genSnap2.result.summary.unchanged >= 1);
+  const apply2 = await submitJob({
+    hostId: 'local',
+    projectPath: project,
+    op: 'apply',
+    params: { previewJobId: gen2.jobId },
+    clientRequestId: 'rw-it-apply-2',
+  });
+  const applySnap2 = await waitJob(apply2.jobId);
+  assert.equal(applySnap2.status, 'succeeded', JSON.stringify(applySnap2.error));
+  assert.equal(applySnap2.result.consumed, true);
+  const finalStatus = await queryStatus();
+  assert.equal(finalStatus.freshness, 'fresh');
+});

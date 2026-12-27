@@ -11,6 +11,7 @@ import {
   buildNarrativePrompt,
 } from './prompts.mjs';
 import { truncateUtf8, utf8Bytes } from './util.mjs';
+import { wrapRepoWikiMarkdown } from './repowiki.mjs';
 
 export { NARRATIVE_TEMPLATE_VERSION };
 
@@ -234,6 +235,20 @@ export async function generateNarrativePage(input) {
     const fixed = applyPageBudget(markdown, maxPageBytes);
     markdown = fixed.markdown;
     truncated = true;
+  }
+
+  if (page && page.repoWiki === true) {
+    const sourcePaths = (Array.isArray(page.sources) ? page.sources : [])
+      .filter((s) => !(s && typeof s === 'object' && s.skipped === 'dir'))
+      .map((s) => (typeof s === 'string' ? s : s?.path))
+      .filter((p) => typeof p === 'string' && p !== '');
+    markdown = wrapRepoWikiMarkdown({ title: page.title, markdown, sources: sourcePaths });
+    const wrapped = applyPageBudget(markdown, maxPageBytes);
+    markdown = wrapped.markdown;
+    if (wrapped.truncated) {
+      truncated = true;
+      if (!warnings.includes('output-truncated')) warnings.push('output-truncated');
+    }
   }
 
   return {

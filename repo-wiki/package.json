@@ -1,9 +1,9 @@
 {
   "name": "workbench-plugin-repo-wiki",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Workbench plugin: Repo Wiki — static facts + optional model narrative knowledge files with staged preview and apply",
+  "description": "Workbench plugin: Repo Wiki — RepoWiki-compatible knowledge tree with catalog import/derive, incremental updates, staged preview and apply",
   "license": "MIT",
   "keywords": [
     "workbench-plugin",

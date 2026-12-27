@@ -16,6 +16,19 @@ export const SYSTEM_PROMPT = [
   '5. 关键事实（依赖版本、脚本命令、目录结构）以事实摘要为准；不要修改或扩展事实清单。',
 ].join('\n');
 
+export const REPOWIKI_SYSTEM_PROMPT = [
+  '你是代码仓库文档整理助手，为 RepoWiki 撰写中文知识主题页面。',
+  '必须遵守：',
+  '1. 只依据提供的事实摘要、页面说明与源码摘录作答；不确定或未提供的内容明确写“未知/未提供”，不得编造依赖、命令、路径或行为。',
+  '2. 只输出 Markdown 正文：从与页面标题一致的一级标题开始；不要输出 <cite> 引用块和“## 目录”章节（由系统自动注入），不要输出 HTML 标签或脚本。',
+  '3. 用清晰的 ## / ### 章节组织内容；可按需输出 mermaid 代码块描述结构或流程。',
+  '4. 引用源码统一使用 Markdown 链接：[相对路径:起始行-结束行](file://相对路径#L起始行-L结束行)，行号取自下方源码摘录左侧显示的行号；不要编造绝对路径或本机路径。在每个主要小节末尾用“**章节来源**”列出该节引用，例如：',
+  '   **章节来源**',
+  '   - [src/index.ts:1-12](file://src/index.ts#L1-L12)',
+  '5. 不输出任何密钥、token、环境变量值或其他敏感信息；如摘录中出现脱敏占位符，保持原样不要推测原文。',
+  '6. 关键事实（依赖版本、脚本命令、目录结构）以事实摘要为准；不要修改或扩展事实清单。',
+].join('\n');
+
 function codeFence(text) {
   const s = String(text);
   const matches = s.match(/`{3,}/g) ?? [];
@@ -23,6 +36,16 @@ function codeFence(text) {
   for (const m of matches) longest = Math.max(longest, m.length);
   const fence = '`'.repeat(Math.max(3, longest + 1));
   return `${fence}text\n${s}\n${fence}`;
+}
+
+function numberedCodeFence(text) {
+  const lines = String(text ?? '').split('\n');
+  const numbered = lines.map((line, i) => `${i + 1}: ${line}`).join('\n');
+  const matches = numbered.match(/`{3,}/g) ?? [];
+  let longest = 0;
+  for (const m of matches) longest = Math.max(longest, m.length);
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return `${fence}text\n${numbered}\n${fence}`;
 }
 
 export function buildFactsSummary(facts) {
@@ -65,6 +88,12 @@ export function buildFactsSummary(facts) {
 }
 
 function pageInstruction(page) {
+  if (page.repoWiki === true) {
+    const desc = typeof page.description === 'string' && page.description !== '' && page.description !== page.id
+      ? `主题说明：${page.description}\n`
+      : '';
+    return `${desc}请撰写《${page.title}》主题页面：基于事实摘要与源码摘录说明该主题的职责、关键实现、交互关系与注意事项，使用清晰的 ## 章节组织内容。`;
+  }
   if (page.id === 'architecture') {
     return '请撰写《架构总览》：说明项目定位、主要模块与职责边界、模块间依赖方向与数据流、关键入口与运行形态、可观察到的设计取舍与潜在风险。';
   }
@@ -82,29 +111,39 @@ function pageInstruction(page) {
 
 /**
  * 装配叙述页提示词：事实摘要 + 受预算源码摘录，整体（含 system）按 maxBytes 截断。
+ * RepoWiki 模式下源码摘录附带行号并指示 RepoWiki 引用格式。
  */
 export function buildNarrativePrompt({ page, facts, factsDigest, excerpts, maxBytes }) {
-  const system = SYSTEM_PROMPT;
+  const repoWiki = page?.repoWiki === true;
+  const system = repoWiki ? REPOWIKI_SYSTEM_PROMPT : SYSTEM_PROMPT;
   const budget = Number.isFinite(maxBytes) ? Math.max(1024, maxBytes) : 131072;
-  const header = [
+  const headerLines = [
     `# 页面：${page.title}`,
     `页面文件：${page.file}`,
     `事实摘要指纹：${factsDigest}`,
-    '',
-    pageInstruction(page),
-    '',
-    '## 事实摘要',
-    buildFactsSummary(facts),
-    '',
-    '## 源码摘录',
-  ].join('\n');
-  const footer = [
-    '',
-    '## 输出要求',
-    '- 输出中文 Markdown 正文，从一级标题开始。',
-    '- 引用源码使用上方摘录中的相对路径（必要时标行号），不要引用未提供的文件。',
-    '- 不要输出敏感信息；不要编造事实摘要之外的内容。',
-  ].join('\n');
+  ];
+  if (repoWiki && typeof page.description === 'string' && page.description !== '') {
+    headerLines.push(`主题说明：${page.description}`);
+  }
+  headerLines.push('', pageInstruction(page), '', '## 事实摘要', buildFactsSummary(facts), '', '## 源码摘录');
+  const header = headerLines.join('\n');
+  const footer = repoWiki
+    ? [
+        '',
+        '## 输出要求',
+        `- 输出中文 Markdown 正文，从一级标题 \`# ${page.title}\` 开始。`,
+        '- 不要输出 <cite> 引用块和“## 目录”章节（系统会自动注入）。',
+        '- 使用 ## 章节组织内容；引用源码使用 [相对路径:起-止](file://相对路径#L起-L止)，行号取自源码摘录左侧行号。',
+        '- 每个主要小节末尾附 **章节来源** 列表，列出该节引用的源码链接。',
+        '- 不要输出敏感信息；不要编造事实摘要之外的内容。',
+      ].join('\n')
+    : [
+        '',
+        '## 输出要求',
+        '- 输出中文 Markdown 正文，从一级标题开始。',
+        '- 引用源码使用上方摘录中的相对路径（必要时标行号），不要引用未提供的文件。',
+        '- 不要输出敏感信息；不要编造事实摘要之外的内容。',
+      ].join('\n');
   const systemBytes = Buffer.byteLength(system, 'utf8');
   const promptBudget = Math.max(512, budget - systemBytes);
   const fixedBytes = Buffer.byteLength(header, 'utf8') + Buffer.byteLength(footer, 'utf8');
@@ -122,7 +161,7 @@ export function buildNarrativePrompt({ page, facts, factsDigest, excerpts, maxBy
     const heading = `\n### ${ex.path}${ex.truncated ? '（摘录截断）' : ''}\n`;
     const headingBytes = Buffer.byteLength(heading, 'utf8');
     if (headingBytes + 16 > remaining) {
-      parts.push('\n> 源码摘录因输入预算已截断。');
+      parts.push('\n> 源码摘录因预算已截断。');
       break;
     }
     remaining -= headingBytes;
@@ -132,7 +171,7 @@ export function buildNarrativePrompt({ page, facts, factsDigest, excerpts, maxBy
     if (Buffer.byteLength(body, 'utf8') < Buffer.byteLength(ex.text ?? '', 'utf8')) {
       body += '\n（摘录已截断）';
     }
-    const block = `${heading}${codeFence(body)}\n`;
+    const block = `${heading}${repoWiki ? numberedCodeFence(body) : codeFence(body)}\n`;
     const blockBytes = Buffer.byteLength(block, 'utf8');
     if (blockBytes > remaining) {
       parts.push('\n> 源码摘录因输入预算已截断。');

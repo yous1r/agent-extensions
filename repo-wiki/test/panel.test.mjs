@@ -1033,3 +1033,154 @@ test('控制器：源码片段展开/复制与错误展示、搜索结果过滤�
   assert.match(c.currentContent()?.text ?? '', /文件内容/);
   harness.unmount();
 });
+
+test('RepoWiki 渲染：<cite> 引用块、file:// 源码链接协议与源码回调', async () => {
+  const h = (tag, props = {}, ...children) => ({ tag, props, children: children.flat() });
+  const harness = mountPanelHarness();
+  const render = harness.hook.renderMarkdownSafe;
+  const sourceRefs = [];
+  const markdown = [
+    '# 项目概览',
+    '',
+    '<cite>',
+    '**本文引用的文件**',
+    '- [src/index.ts](file://src/index.ts)',
+    '- [中文 路径.md](file://%E4%B8%AD%E6%96%87%20%E8%B7%AF%E5%BE%84.md)',
+    '</cite>',
+    '',
+    '## 目录',
+    '',
+    '1. [引言](#引言)',
+    '',
+    '**章节来源**',
+    '- [src/index.ts:1-12](file://src/index.ts#L1-L12)',
+  ].join('\n');
+  const tree = render(markdown, { h, onSourceRef: (p) => sourceRefs.push(p) });
+  const cites = [];
+  const sourceLinks = [];
+  (function walk(node) {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (!node || typeof node !== 'object') return;
+    if (node.tag === 'blockquote' && String(node.props?.class || '').includes('repo-wiki-cite')) cites.push(node);
+    if (node.tag === 'a' && String(node.props?.class || '').includes('repo-wiki-source-link')) sourceLinks.push(node);
+    (node.children || []).forEach(walk);
+  })(tree);
+  assert.equal(cites.length, 1, 'cite 块必须受控渲染为引用区块而非原始 HTML 元素');
+  assert.equal(JSON.stringify(tree).includes('"tag":"cite"'), false);
+  assert.ok(sourceLinks.length >= 3);
+  sourceLinks[0].props.onClick({ preventDefault() {} });
+  sourceLinks[2].props.onClick({ preventDefault() {} });
+  assert.deepEqual(sourceRefs, ['src/index.ts', 'src/index.ts']);
+  const linksText = JSON.stringify(cites[0]);
+  assert.ok(linksText.includes('中文 路径.md'));
+
+  assert.equal(harness.hook.classifyLink('file://src/index.ts#L1-L12').kind, 'source');
+  assert.equal(harness.hook.classifyLink('file://src/index.ts#L1-L12').file, 'src/index.ts');
+  assert.equal(harness.hook.classifyLink('file://src/index.ts#L1-L12').hash, 'L1-L12');
+  assert.equal(harness.hook.classifyLink('file:///etc/passwd').kind, 'unsafe');
+  assert.equal(harness.hook.classifyLink('file://../up.md').kind, 'unsafe');
+  assert.equal(harness.hook.classifyLink('file://%2e%2e/up.md').kind, 'unsafe');
+});
+
+test('控制器：RepoWiki 层级目录导航（按 order/parentId 排序、缩进深度、过滤元数据 artifacts）', async () => {
+  const harness = mountPanelHarness();
+  harness.setConfig({ outputDir: '.qoder/repowiki/zh' });
+  harness.setStatus('D:/proj-a', {
+    generated: true,
+    manifestStatus: 'ok',
+    freshness: 'fresh',
+    outputDir: '.qoder/repowiki/zh',
+    pages: [
+      { id: 'topic:root', file: 'content/根主题/根主题.md', title: '根主题', kind: 'narrative', status: 'fresh', parentId: null, depth: 0, order: 0, path: '/p/content/根主题/根主题.md' },
+      { id: 'topic:child', file: 'content/根主题/子主题.md', title: '子主题', kind: 'narrative', status: 'fresh', parentId: 'topic:root', depth: 1, order: 1, path: '/p/content/根主题/子主题.md' },
+      { id: 'topic:grand', file: 'content/根主题/子主题/孙主题.md', title: '孙主题', kind: 'narrative', status: 'fresh', parentId: 'topic:child', depth: 2, order: 2, path: '/p/content/根主题/子主题/孙主题.md' },
+      { id: 'topic:leaf', file: 'content/独立主题.md', title: '独立主题', kind: 'narrative', status: 'fresh', parentId: null, depth: 0, order: 1, path: '/p/content/独立主题.md' },
+      { id: 'repowiki-metadata', file: 'meta/repowiki-metadata.json', title: 'RepoWiki 元数据', kind: 'artifact', status: 'fresh' },
+    ],
+  });
+  const c = harness.createController();
+  await settle();
+  await settle();
+  const all = c.navPagesAll();
+  assert.deepEqual(Array.from(all, (p) => p.id), ['topic:root', 'topic:child', 'topic:grand', 'topic:leaf']);
+  assert.deepEqual(Array.from(all, (p) => p.navDepth), [0, 1, 2, 0]);
+  assert.equal(all.some((p) => p.kind === 'artifact'), false, '元数据 artifact 不进入导航');
+  // 搜索过滤保留层级深度
+  c.setSearchQuery('孙主题');
+  assert.deepEqual(Array.from(c.navPages(), (p) => [p.id, p.navDepth]), [['topic:grand', 2]]);
+  harness.unmount();
+});
+
+test('控制器：autoUpdate 开启时发现过期/待建立基线自动准备增量预览，写入仍需确认且不重复触发', async () => {
+  const harness = mountPanelHarness();
+  harness.setConfig({ autoUpdate: true, model: '', outputDir: '.qoder/repowiki/zh' });
+  harness.setStatus('D:/proj-a', {
+    generated: true,
+    imported: true,
+    manifestStatus: 'missing',
+    freshness: 'unknown',
+    outputDir: '.qoder/repowiki/zh',
+    stalePages: [],
+    pages: [
+      { id: 'topic:root', file: 'content/根主题/根主题.md', title: '根主题', kind: 'narrative', status: 'fresh', path: '/p/content/根主题/根主题.md' },
+    ],
+  });
+  const c = harness.createController();
+  await settle();
+  await settle();
+  await settle();
+  const posts = () => harness.calls.filter((x) => x.method === 'POST' && x.path === '/api/plugins/repo-wiki/projects/jobs');
+  const gens = posts().filter((x) => JSON.parse(x.init.body).op === 'generate');
+  assert.equal(gens.length, 1, '应自动触发一次增量生成预览');
+  assert.equal(JSON.parse(gens[0].init.body).params.mode, 'incremental');
+  assert.equal(c.confirmModal(), null, '自动更新只准备暂存预览，不自动确认写入');
+  assert.equal(c.activeJobId() !== null, true);
+
+  // 模拟生成作业完成：仅有 manifest/_preview 暂存的导入基线预览也应可应用
+  const jobId = c.activeJobId();
+  harness.setJobStatus(jobId, {
+    status: 'succeeded',
+    phase: 'staged',
+    result: {
+      kind: 'generate',
+      mode: 'incremental',
+      manifestChanged: true,
+      summary: { create: 0, update: 0, unchanged: 2, skipUserModified: 0, failed: 0, deferred: 0, modelDisabled: 0, delete: 0 },
+      pages: [
+        { id: 'topic:root', file: 'content/根主题/根主题.md', title: '根主题', kind: 'narrative', action: 'unchanged', staged: false },
+        { id: 'repowiki-metadata', file: 'meta/repowiki-metadata.json', title: 'RepoWiki 元数据', kind: 'artifact', action: 'unchanged', staged: false },
+      ],
+    },
+    staged: {
+      available: true,
+      jobId,
+      files: [{ path: 'manifest.json', bytes: 2 }, { path: '_preview.json', bytes: 2 }],
+      totalBytes: 4,
+      createdAt: '2026-12-27T00:00:00.000Z',
+    },
+  });
+  harness.flushIntervals();
+  await settle();
+  await settle();
+  await settle();
+  assert.equal(c.previewJob()?.jobId, jobId, '基线导入的 manifest-only 预览应保留并可应用');
+  assert.equal(c.viewMode(), 'preview');
+  assert.equal(c.activeJobId(), null);
+
+  // 已有预览或重复刷新时不再自动提交新作业
+  await c._internals.refreshStatus(999, c._internals.currentContext());
+  await settle();
+  assert.equal(posts().filter((x) => JSON.parse(x.init.body).op === 'generate').length, 1);
+  harness.unmount();
+
+  // 未开启 autoUpdate：过期也不自动触发
+  const harness2 = mountPanelHarness();
+  harness2.setConfig({ autoUpdate: false, model: '', outputDir: '.qoder/repowiki/zh' });
+  harness2.setStatus('D:/proj-a', { generated: true, freshness: 'stale', pages: [], stalePages: ['overview'] });
+  harness2.createController();
+  await settle();
+  await settle();
+  const gens2 = harness2.calls.filter((x) => x.method === 'POST' && x.path === '/api/plugins/repo-wiki/projects/jobs');
+  assert.equal(gens2.length, 0);
+  harness2.unmount();
+});

@@ -41,7 +41,7 @@ function makeJobCtx(project, config, params = {}) {
     hostId: 'local',
     projectPath: '/fake/project',
     params,
-    config,
+    config: { outputDir: 'docs/repo-wiki', ...(config ?? {}) },
     project,
     signal: controller.signal,
     progress(update) {

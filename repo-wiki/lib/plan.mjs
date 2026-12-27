@@ -2,6 +2,8 @@
  * repo-wiki 页计划与增量判定（纯逻辑，无 IO）：
  * - 候选页：静态事实层（index/overview/tech-stack/structure/onboarding/files）+ 模型叙述层
  *   （architecture/modules/flows/glossary；模型留空时仅保留既有叙述页并标 model-disabled）；
+ * - RepoWiki 布局（config.repoWikiLayout）：导入 `.qoder/repowiki/zh/meta/repowiki-metadata.json`
+ *   catalog 或从代码派生主题树，页面按 RepoWiki 规则放在 content/ 主题目录下，并同步生成 meta 元数据；
  * - 增量：按 manifest 内容哈希/依赖指纹/模板与提示词版本/模型判定 create/update/unchanged/
  *   skip-user-modified/deferred/model-disabled，尊重手改与既有非受管同名文件；
  * - 叙述页受 maxModelPagesPerRun 预算约束，超出的标记 deferred；
@@ -10,6 +12,7 @@
 import {
   MAX_FLOW_PAGES,
   MAX_MODULE_PAGES,
+  REPOWIKI_META_FILE,
   RepoWikiError,
   flowFilePath,
   joinPosix,
@@ -38,7 +41,16 @@ import {
   PROMPT_VERSION,
 } from './prompts.mjs';
 import {
+  METADATA_ID,
+  deriveTopicSpecs,
+  directorySourceRef,
+  expandTopicSources,
+  renderRepoWikiMetadata,
+  wrapRepoWikiMarkdown,
+} from './repowiki.mjs';
+import {
   canonicalJson,
+  codeSpan,
   compareStrings,
   isRecord,
   sha256Hex,
@@ -118,6 +130,7 @@ export function deriveModules(snapshot, facts) {
       file: moduleFilePath(slug),
       title: `模块：${group.moduleKey}`,
       paths: group.paths,
+      sourcePaths: group.paths,
       excerptPaths: selectExcerptPaths(group.paths, 6),
       bytes: group.bytes,
     });
@@ -161,13 +174,15 @@ export function deriveFlows(snapshot, facts) {
       file: flowFilePath(slug),
       title: c.kind === 'entry' ? `入口流程：${c.sourcePath}` : `关键流程：${c.sourcePath}`,
       sourcePath: c.sourcePath,
+      sourcePaths: [c.sourcePath],
     });
   }
   return out.sort((a, b) => compareStrings(a.file, b.file));
 }
 
 function narrativeSpec({ id, file, title, kind = 'narrative', snapshot, factsDigest, sourcePaths, excerptPaths }) {
-  const refs = fullSourceRefs(snapshot, sourcePaths);
+  const cleanPaths = [...new Set((sourcePaths ?? []).filter((p) => typeof p === 'string' && p !== ''))].sort(compareStrings);
+  const refs = fullSourceRefs(snapshot, cleanPaths);
   return {
     id,
     file,
@@ -176,10 +191,11 @@ function narrativeSpec({ id, file, title, kind = 'narrative', snapshot, factsDig
     generatedBy: 'model',
     model: null,
     templateVersion: NARRATIVE_TEMPLATE_VERSION,
-    sources: buildSourceRefs(snapshot, sourcePaths),
+    sourcePaths: cleanPaths,
+    sources: buildSourceRefs(snapshot, cleanPaths),
     sourceSetDigest: computeSourceSetDigest(refs),
     factsDigest,
-    excerptPaths: excerptPaths ?? selectExcerptPaths(sourcePaths, 6),
+    excerptPaths: excerptPaths ?? selectExcerptPaths(cleanPaths, 6),
     markdown: null,
   };
 }
@@ -205,26 +221,33 @@ function buildNarrativeSpecs({ snapshot, facts, factsDigest, config }) {
   }));
 
   for (const m of modules) {
-    specs.push(narrativeSpec({
-      id: m.id,
-      file: m.file,
-      title: m.title,
-      snapshot,
-      factsDigest,
-      sourcePaths: m.paths,
-      excerptPaths: m.excerptPaths,
-    }));
+    specs.push({
+      ...narrativeSpec({
+        id: m.id,
+        file: m.file,
+        title: m.title,
+        snapshot,
+        factsDigest,
+        sourcePaths: m.paths,
+        excerptPaths: m.excerptPaths,
+      }),
+      moduleKey: m.moduleKey,
+      slug: m.slug,
+    });
   }
   for (const f of flows) {
-    specs.push(narrativeSpec({
-      id: f.id,
-      file: f.file,
-      title: f.title,
-      snapshot,
-      factsDigest,
-      sourcePaths: [f.sourcePath],
-      excerptPaths: [f.sourcePath],
-    }));
+    specs.push({
+      ...narrativeSpec({
+        id: f.id,
+        file: f.file,
+        title: f.title,
+        snapshot,
+        factsDigest,
+        sourcePaths: [f.sourcePath],
+        excerptPaths: [f.sourcePath],
+      }),
+      slug: f.slug,
+    });
   }
 
   const docPaths = [...(facts.docs ?? []), ...manifestPaths].slice(0, 20);
@@ -241,26 +264,554 @@ function buildNarrativeSpecs({ snapshot, facts, factsDigest, config }) {
   return specs;
 }
 
-export function collectCandidateFiles(opts) {
-  const { snapshot, facts, config, manifestResult, projectName } = opts;
-  const files = new Set(['index.md', 'overview.md', 'tech-stack.md', 'structure.md', 'onboarding.md', 'files.md']);
+function renderTestingMarkdown(facts) {
+  const lines = ['# 测试与调试', '', '> 本页由静态扫描生成，列出识别到的测试文件；具体测试命令以清单脚本为准。', ''];
+  lines.push(`共识别 ${facts.tests.length} 个测试文件：`, '');
+  for (const t of facts.tests.slice(0, 200)) lines.push(`- ${codeSpan(t)}`);
+  const cmds = facts.scripts.filter((s) => /test/i.test(s.name));
+  if (cmds.length > 0) {
+    lines.push('', '## 测试脚本', '');
+    for (const s of cmds.slice(0, 20)) lines.push(`- ${codeSpan(s.name)}：${codeSpan(s.command)}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * RepoWiki 布局下的主题页规格：
+ * - imported：使用已有 metadata 中的 wiki_catalogs（id/层级/描述/依赖保持稳定）；
+ * - derived：从代码事实/叙述规格派生主题树；模型留空时保留既有模型叙述主题（model-disabled，不删除）。
+ */
+function buildRepoWikiSpecs(opts) {
+  const { snapshot, facts, factsDigest, config, catalogInfo, projectName, oldManifest } = opts;
   const modelEnabled = typeof config?.model === 'string' && config.model.trim() !== '';
-  if (modelEnabled) {
-    const factsDigest = opts.factsDigest ?? '';
-    const specs = buildNarrativeSpecs({ snapshot, facts, factsDigest, config });
-    for (const s of specs) files.add(s.file);
+  if (catalogInfo?.source === 'imported' && Array.isArray(catalogInfo.topics)) {
+    const specs = catalogInfo.topics.map((t) => {
+      const expanded = expandTopicSources(t, snapshot);
+      const refs = [
+        ...buildSourceRefs(snapshot, expanded.filePaths),
+        ...expanded.dirs.map((dir) => directorySourceRef(dir, snapshot)),
+      ];
+      const sources = normalizeSources(refs);
+      const sourcePaths = sources.map((s) => s.path);
+      return {
+        id: t.id,
+        catalogId: t.catalogId,
+        file: t.file,
+        title: t.title,
+        kind: 'narrative',
+        generatedBy: 'model',
+        repoWiki: true,
+        description: t.description,
+        parentId: t.parentId,
+        depth: t.depth,
+        order: t.order,
+        sourcePaths,
+        sources,
+        sourceSetDigest: computeSourceSetDigest(sources),
+        factsDigest,
+        model: null,
+        templateVersion: NARRATIVE_TEMPLATE_VERSION,
+        excerptPaths: selectExcerptPaths(expanded.filePaths, 6),
+        markdown: null,
+      };
+    });
+    return { origin: 'imported', specs };
+  }
+
+  const rendered = renderFactPages({
+    snapshot,
+    facts,
+    factsDigest,
+    projectName: projectName ?? facts.projectName,
+    maxPageBytes: config.maxPageBytes,
+  });
+  const byRendered = new Map(rendered.map((p) => [p.id, p]));
+  const narrativeSpecs = modelEnabled ? buildNarrativeSpecs({ snapshot, facts, factsDigest, config }) : [];
+  const byNarr = new Map(narrativeSpecs.map((s) => [s.id, s]));
+  const nodes = deriveTopicSpecs({ factPages: rendered, narrativeSpecs, snapshot });
+  const specs = [];
+  for (const node of nodes) {
+    if (node.kind === 'fact' && node.synthetic === 'testing') {
+      const sources = normalizeSources(buildSourceRefs(snapshot, node.sourcePaths));
+      const sourcePaths = sources.map((s) => s.path);
+      specs.push({
+        id: node.id,
+        file: node.file,
+        title: node.title,
+        kind: 'fact',
+        generatedBy: 'static',
+        repoWiki: true,
+        templateVersion: FACT_TEMPLATE_VERSION,
+        parentId: node.parentId,
+        depth: node.depth,
+        order: node.order,
+        sourcePaths,
+        sources,
+        sourceSetDigest: computeSourceSetDigest(sources),
+        factsDigest,
+        markdown: wrapRepoWikiMarkdown({ title: node.title, markdown: renderTestingMarkdown(facts), sources: sourcePaths }),
+        excerptPaths: [],
+      });
+    } else if (node.kind === 'fact' && node.baseId && byRendered.has(node.baseId)) {
+      const base = byRendered.get(node.baseId);
+      const sources = normalizeSources(base.sources ?? []);
+      const sourcePaths = sources.map((s) => s.path);
+      specs.push({
+        id: node.id,
+        file: node.file,
+        title: node.title,
+        kind: 'fact',
+        generatedBy: 'static',
+        repoWiki: true,
+        templateVersion: base.templateVersion,
+        parentId: node.parentId,
+        depth: node.depth,
+        order: node.order,
+        sourcePaths,
+        sources,
+        sourceSetDigest: base.sourceSetDigest ?? computeSourceSetDigest(sources),
+        factsDigest,
+        markdown: wrapRepoWikiMarkdown({ title: node.title, markdown: base.markdown, sources: sourcePaths }),
+        excerptPaths: [],
+      });
+    } else if (node.kind === 'narrative' && byNarr.has(node.baseId ?? node.id)) {
+      const base = byNarr.get(node.baseId ?? node.id);
+      specs.push({
+        ...base,
+        id: node.id,
+        file: node.file,
+        title: node.title,
+        parentId: node.parentId,
+        depth: node.depth,
+        order: node.order,
+        repoWiki: true,
+      });
+    }
+  }
+  if (!modelEnabled && oldManifest) {
+    for (const old of oldManifest.pages) {
+      if (old.kind !== 'narrative') continue;
+      if (specs.some((s) => s.id === old.id && s.file === old.file)) continue;
+      specs.push({
+        id: old.id,
+        file: old.file,
+        title: old.title,
+        kind: 'narrative',
+        generatedBy: old.generatedBy,
+        model: old.model,
+        templateVersion: old.templateVersion,
+        sources: old.sources,
+        sourceSetDigest: old.sourceSetDigest,
+        factsDigest: old.factsDigest,
+        excerptPaths: [],
+        markdown: null,
+        repoWiki: true,
+        preserved: true,
+        parentId: old.parentId,
+        depth: old.depth,
+        order: old.order,
+        sourcePaths: (old.sources ?? []).map((s) => s.path),
+      });
+    }
+  }
+  return { origin: 'derived', specs };
+}
+
+export function collectCandidateFiles(opts) {
+  const { snapshot, facts, config, manifestResult, projectName, factsDigest, catalogInfo } = opts;
+  const files = new Set();
+  if (config?.repoWikiLayout === true) {
+    const oldManifest = manifestResult?.status === 'ok' ? manifestResult.manifest : null;
+    const info = buildRepoWikiSpecs({
+      snapshot,
+      facts,
+      factsDigest: factsDigest ?? '',
+      config,
+      catalogInfo,
+      projectName,
+      oldManifest,
+    });
+    for (const s of info.specs) files.add(s.file);
+    files.add(REPOWIKI_META_FILE);
+  } else {
+    for (const f of ['index.md', 'overview.md', 'tech-stack.md', 'structure.md', 'onboarding.md', 'files.md']) files.add(f);
+    const modelEnabled = typeof config?.model === 'string' && config.model.trim() !== '';
+    if (modelEnabled) {
+      const specs = buildNarrativeSpecs({ snapshot, facts, factsDigest: factsDigest ?? '', config });
+      for (const s of specs) files.add(s.file);
+    }
   }
   if (manifestResult?.status === 'ok') {
     for (const page of manifestResult.manifest.pages) files.add(page.file);
   }
-  void projectName;
   return [...files].sort(compareStrings);
 }
 
+function decideRepoWikiPage(spec, ctx) {
+  const { old, existing, mode, overwriteUserModified, modelEnabled, origin, config, oldManifest, budget, promptVersion } = ctx;
+  const structuralRoot = ctx.structuralChange === true && (spec.parentId ?? null) === null;
+  const expectedOldHash = existing.exists ? (existing.sha256 ?? null) : null;
+  const modifiedFromOld = existing.exists && old !== null && existing.sha256 !== old.contentHash;
+  const base = {
+    ...spec,
+    overwrite: false,
+    conflictExisting: false,
+    expectedOldHash,
+    needsGeneration: false,
+    visible: existing.exists || old !== null,
+    present: existing.exists,
+    filePresentBefore: existing.exists,
+  };
+  if (modifiedFromOld && !overwriteUserModified) {
+    return { ...base, action: 'skip-user-modified', visible: old !== null || existing.exists, present: existing.exists };
+  }
+
+  if (spec.kind === 'fact') {
+    const d = decideStaticPage(spec, { old, existing, mode, overwriteUserModified });
+    return { ...d, present: existing.exists || d.action === 'create' || d.action === 'update' || d.action === 'unchanged' };
+  }
+
+  if (origin === 'imported') {
+    if (existing.exists && old === null) {
+      return {
+        ...base,
+        action: 'unchanged',
+        adopt: true,
+        adoptGeneratedBy: 'imported',
+        adoptHash: existing.sha256 ?? null,
+        adoptBytes: typeof existing.bytes === 'number' ? existing.bytes : 0,
+        generatedBy: 'imported',
+        visible: true,
+        present: true,
+      };
+    }
+    if (existing.exists) {
+      const oldIsImported = old.generatedBy === 'imported';
+      const sameHierarchy = (old.parentId ?? null) === (spec.parentId ?? null) &&
+        (old.depth ?? 0) === (spec.depth ?? 0);
+      const depsSame = (oldIsImported
+        ? old.title === spec.title && old.sourceSetDigest === spec.sourceSetDigest && sameHierarchy
+        : old.generatedBy === 'model' &&
+          old.model === (config.model || null) &&
+          old.templateVersion === NARRATIVE_TEMPLATE_VERSION &&
+          oldManifest?.generator?.promptVersion === promptVersion &&
+          old.title === spec.title &&
+          old.sourceSetDigest === spec.sourceSetDigest && sameHierarchy) && !structuralRoot;
+      if (mode !== 'full' && depsSame) {
+        return { ...base, action: 'unchanged', generatedBy: old.generatedBy, visible: true, present: true };
+      }
+      if (!modelEnabled) {
+        return { ...base, action: 'model-disabled', generatedBy: old.generatedBy, visible: true, present: true };
+      }
+      if (budget.left > 0) {
+        budget.left -= 1;
+        return {
+          ...base,
+          action: 'update',
+          generatedBy: 'model',
+          model: config.model,
+          needsGeneration: true,
+          modelCallsPlanned: 1,
+          overwrite: modifiedFromOld,
+          visible: true,
+          present: true,
+        };
+      }
+      return { ...base, action: 'deferred', generatedBy: old.generatedBy, visible: true, present: true };
+    }
+    if (old !== null) {
+      if (modelEnabled) {
+        if (budget.left > 0) {
+          budget.left -= 1;
+          return { ...base, action: 'update', generatedBy: 'model', model: config.model, needsGeneration: true, modelCallsPlanned: 1, visible: true, present: false };
+        }
+        return { ...base, action: 'deferred', generatedBy: old.generatedBy, visible: true, present: false };
+      }
+      return { ...base, action: 'model-disabled', generatedBy: old.generatedBy, visible: true, present: false };
+    }
+    if (modelEnabled) {
+      if (budget.left > 0) {
+        budget.left -= 1;
+        return { ...base, action: 'create', generatedBy: 'model', model: config.model, needsGeneration: true, modelCallsPlanned: 1, visible: true, present: true };
+      }
+      return { ...base, action: 'deferred', generatedBy: 'model', visible: false, present: false };
+    }
+    return { ...base, action: 'model-disabled', generatedBy: 'model', visible: false, present: false };
+  }
+
+  // 派生布局：未受管的同名既有文件不覆盖
+  if (existing.exists && old === null && !overwriteUserModified) {
+    return { ...base, action: 'skip-user-modified', conflictExisting: true, visible: false, present: false };
+  }
+  const depsSame =
+    old !== null &&
+    existing.exists &&
+    existing.sha256 === old.contentHash &&
+    old.generatedBy === 'model' &&
+    old.model === config.model &&
+    old.templateVersion === NARRATIVE_TEMPLATE_VERSION &&
+    old.title === spec.title &&
+    old.sourceSetDigest === spec.sourceSetDigest &&
+    oldManifest?.generator?.promptVersion === promptVersion &&
+    !structuralRoot;
+  if (mode !== 'full' && depsSame) {
+    return { ...base, action: 'unchanged', generatedBy: 'model', visible: true, present: true };
+  }
+  if (budget.left > 0) {
+    budget.left -= 1;
+    return {
+      ...base,
+      action: old !== null ? 'update' : 'create',
+      generatedBy: 'model',
+      model: config.model,
+      overwrite: existing.exists && (modifiedFromOld || (old === null && overwriteUserModified)),
+      conflictExisting: existing.exists && old === null,
+      needsGeneration: true,
+      modelCallsPlanned: 1,
+      visible: true,
+      present: true,
+    };
+  }
+  return { ...base, action: 'deferred', generatedBy: 'model', visible: old !== null, present: existing.exists };
+}
+
+function decideMetadataPage(input) {
+  const { markdown, factsDigest, existing, old, mode, overwriteUserModified, origin, catalogInfo } = input;
+  const metaSpec = {
+    id: METADATA_ID,
+    file: REPOWIKI_META_FILE,
+    title: 'RepoWiki 元数据',
+    kind: 'artifact',
+    generatedBy: origin === 'imported' ? 'imported' : 'static',
+    model: null,
+    templateVersion: 1,
+    markdown,
+    sources: [],
+    sourceSetDigest: null,
+    factsDigest,
+  };
+  const expectedOldHash = existing.exists ? (existing.sha256 ?? null) : null;
+  if (existing.exists && old === null) {
+    const newHash = hashContent(markdown);
+    if (existing.sha256 === newHash) {
+      return {
+        ...metaSpec,
+        action: 'unchanged',
+        adopt: true,
+        adoptHash: newHash,
+        adoptBytes: utf8Bytes(markdown),
+        adoptGeneratedBy: metaSpec.generatedBy,
+        overwrite: false,
+        conflictExisting: false,
+        expectedOldHash,
+        needsGeneration: false,
+        visible: true,
+        present: true,
+        filePresentBefore: true,
+      };
+    }
+    if (catalogInfo && catalogInfo.raw !== null && (catalogInfo.source === 'imported' || catalogInfo.source === 'derived')) {
+      return {
+        ...metaSpec,
+        action: 'create',
+        overwrite: true,
+        conflictExisting: false,
+        expectedOldHash,
+        needsGeneration: true,
+        visible: true,
+        present: true,
+        filePresentBefore: true,
+      };
+    }
+  }
+  const d = decideStaticPage(metaSpec, { old, existing, mode, overwriteUserModified });
+  return {
+    ...d,
+    present: existing.exists || d.action === 'create' || d.action === 'update' || d.action === 'unchanged',
+    filePresentBefore: existing.exists,
+  };
+}
+
+function metadataSpecsFromPages(topicPages) {
+  return topicPages.map((p) => ({
+    id: p.id,
+    catalogId: p.catalogId,
+    title: p.title,
+    description: p.description,
+    parentId: p.parentId,
+    depth: p.depth,
+    order: p.order,
+    sourcePaths: p.sourcePaths,
+    sources: p.sources,
+    present: p.present === true,
+    action: p.action,
+    kind: p.kind,
+  }));
+}
+
+function buildMetadataPage(opts) {
+  const { projectName, topicPages, existing, old, mode, overwriteUserModified, nowIso, origin, catalogInfo, factsDigest } = opts;
+  const markdown = renderRepoWikiMetadata({
+    specs: metadataSpecsFromPages(topicPages),
+    existingRaw: catalogInfo?.raw ?? null,
+    existingText: catalogInfo?.text ?? null,
+    origin,
+    nowIso,
+    projectName,
+  });
+  return decideMetadataPage({ markdown, factsDigest, existing, old, mode, overwriteUserModified, origin, catalogInfo });
+}
+
+/** 模型生成完成后（可能有失败页）重新渲染并判定 RepoWiki 元数据页。 */
+export function recomputeRepoWikiMetadataPage(plan, opts = {}) {
+  const rw = plan?.repoWiki;
+  if (!rw) return null;
+  const idx = plan.pages.findIndex((p) => p.file === REPOWIKI_META_FILE);
+  if (idx === -1) return null;
+  const topicPages = plan.pages.filter((p) => p.kind !== 'artifact');
+  const nowIso = typeof opts.nowIso === 'string' ? opts.nowIso : rw.nowIso;
+  const markdown = renderRepoWikiMetadata({
+    specs: metadataSpecsFromPages(topicPages),
+    existingRaw: rw.catalogInfo?.raw ?? null,
+    existingText: rw.catalogInfo?.text ?? null,
+    origin: rw.origin,
+    nowIso,
+    projectName: rw.projectName,
+  });
+  const rebuilt = decideMetadataPage({
+    markdown,
+    factsDigest: rw.factsDigest,
+    existing: rw.metadataExisting,
+    old: rw.metadataOld,
+    mode: rw.mode,
+    overwriteUserModified: rw.overwriteUserModified,
+    origin: rw.origin,
+    catalogInfo: rw.catalogInfo,
+  });
+  plan.pages[idx] = rebuilt;
+  return rebuilt;
+}
+
+function buildRepoWikiPlan(opts) {
+  const {
+    snapshot, facts, factsDigest, config, mode, overwriteUserModified, nowIso,
+    projectName, catalogInfo, structuralChange,
+  } = opts;
+  const manifestResult = opts.manifestResult ?? { status: 'missing', manifest: null };
+  const oldManifest = manifestResult.status === 'ok' ? manifestResult.manifest : null;
+  const manifestValid = oldManifest !== null;
+  const outputs = opts.existingOutputs instanceof Map
+    ? opts.existingOutputs
+    : new Map(Object.entries(opts.existingOutputs ?? {}));
+  const existingOf = (file) => {
+    const found = outputs.get(file);
+    return found && typeof found === 'object' ? found : { exists: false, sha256: null, bytes: 0 };
+  };
+  const oldById = new Map((oldManifest?.pages ?? []).map((p) => [p.id, p]));
+  const oldFor = (id, file) => {
+    const old = oldById.get(id);
+    return old !== undefined && old.file === file ? old : null;
+  };
+  const modelEnabled = config.model !== '';
+  const specsInfo = buildRepoWikiSpecs({ snapshot, facts, factsDigest, config, catalogInfo, projectName, oldManifest });
+  const origin = specsInfo.origin;
+  const budget = { left: config.maxModelPagesPerRun };
+  const topicPages = [];
+  for (const spec of specsInfo.specs) {
+    const existing = existingOf(spec.file);
+    const old = oldFor(spec.id, spec.file);
+    let decided;
+    if (spec.preserved) {
+      decided = {
+        ...spec,
+        action: 'model-disabled',
+        overwrite: false,
+        conflictExisting: false,
+        expectedOldHash: existing.exists ? (existing.sha256 ?? null) : null,
+        needsGeneration: false,
+        visible: true,
+        present: existing.exists,
+        filePresentBefore: existing.exists,
+      };
+    } else {
+      decided = decideRepoWikiPage(spec, {
+        old,
+        existing,
+        mode,
+        overwriteUserModified,
+        modelEnabled,
+        origin,
+        config,
+        oldManifest,
+        budget,
+        promptVersion: PROMPT_VERSION,
+        structuralChange: structuralChange === true,
+      });
+    }
+    decided.filePresentBefore = existing.exists;
+    topicPages.push(decided);
+  }
+
+  const metaExisting = existingOf(REPOWIKI_META_FILE);
+  const metaOld = oldFor(METADATA_ID, REPOWIKI_META_FILE);
+  const metadataPage = buildMetadataPage({
+    projectName: projectName ?? facts.projectName,
+    topicPages,
+    existing: metaExisting,
+    old: metaOld,
+    mode,
+    overwriteUserModified,
+    nowIso,
+    origin,
+    catalogInfo: catalogInfo ?? null,
+    factsDigest,
+  });
+  const pages = [...topicPages, metadataPage];
+
+  const deletions = [];
+  if (manifestValid) {
+    const plannedFiles = new Set(pages.map((p) => p.file));
+    for (const old of oldManifest.pages) {
+      if (plannedFiles.has(old.file)) {
+        const samePage = pages.some((p) => p.id === old.id && p.file === old.file);
+        if (samePage) continue;
+        // 同一路径被新的主题 id 接管时不做删除，旧条目由 manifest 草稿替换
+        continue;
+      }
+      deletions.push({ id: old.id, file: old.file, entry: old });
+    }
+  }
+
+  const summary = summarizePlan(pages, deletions.length);
+  return {
+    pages,
+    deletions,
+    summary,
+    outputDir: config.outputDir,
+    mode,
+    modelEnabled,
+    oldManifest,
+    manifestValid,
+    manifestStatus: manifestResult.status,
+    repoWiki: {
+      origin,
+      catalogInfo: catalogInfo ?? null,
+      projectName: projectName ?? facts.projectName,
+      nowIso,
+      factsDigest,
+      metadataExisting: metaExisting,
+      metadataOld: metaOld,
+      mode,
+      overwriteUserModified,
+    },
+  };
+}
+
 /**
- * 生成页计划。existingOutputs: Map<file, { exists, sha256 }>。
+ * 生成页计划。existingOutputs: Map<file, { exists, sha256, bytes }>。
  */
 export function buildPagePlan(opts) {
+  if (opts?.config?.repoWikiLayout === true) return buildRepoWikiPlan(opts);
   const {
     snapshot,
     facts,
@@ -502,7 +1053,7 @@ function decideStaticPage(spec, ctx) {
     existing.exists &&
     existing.sha256 === old.contentHash &&
     newHash === old.contentHash &&
-    old.generatedBy === 'static' &&
+    old.generatedBy === spec.generatedBy &&
     old.templateVersion === spec.templateVersion;
   if (same) {
     return {
@@ -559,10 +1110,15 @@ export function buildManifestDraft(plan, opts = {}) {
   const oldManifest = opts.oldManifest ?? plan.oldManifest ?? null;
   const oldById = new Map((oldManifest?.pages ?? []).map((p) => [p.id, p]));
   const nowIso = typeof opts.nowIso === 'string' ? opts.nowIso : new Date().toISOString();
-  const pluginVersion = typeof opts.pluginVersion === 'string' ? opts.pluginVersion : '0.1.0';
+  const pluginVersion = typeof opts.pluginVersion === 'string' ? opts.pluginVersion : '0.2.0';
   const templateVersion = Number.isInteger(opts.templateVersion) ? opts.templateVersion : FACT_TEMPLATE_VERSION;
   const promptVersion = Number.isInteger(opts.promptVersion) ? opts.promptVersion : PROMPT_VERSION;
   const entries = [];
+  const layoutFields = (page, oldSameFile) => ({
+    ...(typeof page.parentId === 'string' && page.parentId !== '' ? { parentId: page.parentId } : (oldSameFile?.parentId ? { parentId: oldSameFile.parentId } : {})),
+    ...(Number.isInteger(page.depth) && page.depth >= 0 && page.depth <= 6 ? { depth: page.depth } : (Number.isInteger(oldSameFile?.depth) ? { depth: oldSameFile.depth } : {})),
+    ...(Number.isInteger(page.order) && page.order >= 0 && page.order < 200 ? { order: page.order } : (Number.isInteger(oldSameFile?.order) ? { order: oldSameFile.order } : {})),
+  });
   for (const page of plan.pages) {
     const old = oldById.get(page.id);
     const oldSameFile = old !== undefined && old.file === page.file ? old : null;
@@ -582,6 +1138,7 @@ export function buildManifestDraft(plan, opts = {}) {
         sources: normalizeSources(page.sources ?? []),
         sourceSetDigest: page.sourceSetDigest ?? null,
         factsDigest: page.factsDigest ?? null,
+        ...layoutFields(page, oldSameFile),
       }));
     } else if (page.action === 'unchanged' && oldSameFile !== null) {
       entries.push(createPageEntry({
@@ -595,10 +1152,31 @@ export function buildManifestDraft(plan, opts = {}) {
         generatedAt: oldSameFile.generatedAt,
         contentHash: oldSameFile.contentHash,
         bytes: oldSameFile.bytes,
-        sources: page.sources !== undefined ? normalizeSources(page.sources) : oldSameFile.sources,
-        sourceSetDigest: page.sourceSetDigest ?? oldSameFile.sourceSetDigest,
-        factsDigest: page.factsDigest ?? oldSameFile.factsDigest,
+        sources: oldSameFile.sources,
+        sourceSetDigest: oldSameFile.sourceSetDigest,
+        factsDigest: oldSameFile.factsDigest,
+        ...layoutFields(page, oldSameFile),
       }));
+    } else if (page.action === 'unchanged' && page.adopt === true) {
+      const adoptHash = typeof page.adoptHash === 'string' ? page.adoptHash : null;
+      if (adoptHash !== null) {
+        entries.push(createPageEntry({
+          id: page.id,
+          file: page.file,
+          title: page.title,
+          kind: page.kind,
+          generatedBy: page.adoptGeneratedBy ?? (page.kind === 'artifact' ? 'static' : 'imported'),
+          model: null,
+          templateVersion: page.templateVersion ?? 1,
+          generatedAt: nowIso,
+          contentHash: adoptHash,
+          bytes: typeof page.adoptBytes === 'number' ? page.adoptBytes : 0,
+          sources: normalizeSources(page.sources ?? []),
+          sourceSetDigest: page.sourceSetDigest ?? null,
+          factsDigest: page.factsDigest ?? null,
+          ...layoutFields(page, oldSameFile),
+        }));
+      }
     } else if (oldSameFile !== null) {
       // skip-user-modified / deferred / model-disabled / failed / 缺 markdown：保留旧条目
       entries.push(createPageEntry(oldSameFile));
