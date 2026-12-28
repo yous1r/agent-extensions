@@ -4,7 +4,7 @@
   "description": "多轮议事与阶段拍板：220K 上下文 / 20~90 轮最大允许轮次内，达到最小助手回复与用户交互线即可按纪要（HANDOFF.md）流转下一场；未达标会话进入未合格队列，上限/上下文超限不按报错处理。",
   "kind": "scene-template",
   "apiVersion": 1,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "permissions": ["session"],
   "config": {
     "schema": {
