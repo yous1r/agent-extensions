@@ -1,5 +1,6 @@
 import { createFakeProject, createFakeJobCtx, sha256Hex } from './helpers.mjs';
-import { runApply, runGenerate, runStatus } from '../lib/jobs.mjs';
+import { NATIVE_MANIFEST_STATE_KEY, runApply, runGenerate, runStatus } from '../lib/jobs.mjs';
+import { DEFAULT_OUTPUT_DIR } from '../lib/paths.mjs';
 
 export const PREVIEW_JOB_ID = 'job_preview_0001';
 export const LEGACY_OUTPUT_DIR = 'docs/repo-wiki';
@@ -117,7 +118,8 @@ export function writeWiki(fake, file, text, config = {}) {
 }
 
 export function parseWikiManifest(fake, config = {}) {
-  const text = wikiText(fake, 'manifest.json', config);
+  const state = (config.outputDir === DEFAULT_OUTPUT_DIR) ? JSON.parse(fake.stateStore.get(NATIVE_MANIFEST_STATE_KEY) ?? 'null') : null;
+  const text = state?.text ?? wikiText(fake, 'manifest.json', config);
   if (typeof text !== 'string') return null;
   return JSON.parse(text);
 }

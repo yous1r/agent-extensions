@@ -736,6 +736,7 @@ test('控制器：生成确认（模型/页数上限）→ 轮询完成 → 预�
     phase: 'staged',
     result: {
       kind: 'generate',
+      outputDir: '.qoder/repowiki/zh',
       summary: { create: 1, update: 1, unchanged: 0, skipUserModified: 1, failed: 0, deferred: 0, delete: 0 },
       pages: [
         { id: 'index', file: 'index.md', title: 'Wiki 导航', kind: 'fact', action: 'update', overwrite: false, staged: true },
@@ -781,7 +782,8 @@ test('控制器：生成确认（模型/页数上限）→ 轮询完成 → 预�
   c.requestApply();
   const applyModal = c.confirmModal();
   assert.ok(applyModal);
-  assert.match(applyModal.lines.join('\n'), /新增 1 \/ 更新 1/);
+  assert.match(applyModal.lines.join('\n'), /新增 1 \/ 更新 1.*宿主项目状态.*不执行 Git 提交/);
+  assert.doesNotMatch(applyModal.lines.join('\n'), /manifest\.json/);
   applyModal.actions.find((a) => a.title === '确认应用写入').onClick();
   await settle();
   const applyPosts = callsOf(harness, 'POST', '/api/plugins/repo-wiki/projects/jobs').filter((x) => JSON.parse(x.init.body).op === 'apply');

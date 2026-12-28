@@ -10,6 +10,7 @@
  * - 生成 manifest 草稿（由 apply 阶段最终落盘）。
  */
 import {
+  DEFAULT_OUTPUT_DIR,
   MAX_FLOW_PAGES,
   MAX_MODULE_PAGES,
   REPOWIKI_META_FILE,
@@ -658,17 +659,27 @@ function metadataSpecsFromPages(topicPages) {
   }));
 }
 
-function buildMetadataPage(opts) {
-  const { projectName, topicPages, existing, old, mode, overwriteUserModified, nowIso, origin, catalogInfo, factsDigest } = opts;
-  const markdown = renderRepoWikiMetadata({
+function metadataMarkdown(opts) {
+  const { projectName, topicPages, old, nowIso, origin, catalogInfo, outputDir, gitBranch } = opts;
+  const native = outputDir === DEFAULT_OUTPUT_DIR;
+  if (native && origin === 'imported' && old === null && catalogInfo?.exported && catalogInfo.dir === outputDir) {
+    return catalogInfo.text;
+  }
+  return renderRepoWikiMetadata({
     specs: metadataSpecsFromPages(topicPages),
     existingRaw: catalogInfo?.raw ?? null,
     existingText: catalogInfo?.text ?? null,
     origin,
     nowIso,
     projectName,
+    native,
+    gitBranch,
   });
-  return decideMetadataPage({ markdown, factsDigest, existing, old, mode, overwriteUserModified, origin, catalogInfo, outputDir: opts.outputDir });
+}
+
+function buildMetadataPage(opts) {
+  const { existing, old, mode, overwriteUserModified, origin, catalogInfo, factsDigest } = opts;
+  return decideMetadataPage({ markdown: metadataMarkdown(opts), factsDigest, existing, old, mode, overwriteUserModified, origin, catalogInfo, outputDir: opts.outputDir });
 }
 
 /** 模型生成完成后（可能有失败页）重新渲染并判定 RepoWiki 元数据页。 */
@@ -679,14 +690,7 @@ export function recomputeRepoWikiMetadataPage(plan, opts = {}) {
   if (idx === -1) return null;
   const topicPages = plan.pages.filter((p) => p.kind !== 'artifact');
   const nowIso = typeof opts.nowIso === 'string' ? opts.nowIso : rw.nowIso;
-  const markdown = renderRepoWikiMetadata({
-    specs: metadataSpecsFromPages(topicPages),
-    existingRaw: rw.catalogInfo?.raw ?? null,
-    existingText: rw.catalogInfo?.text ?? null,
-    origin: rw.origin,
-    nowIso,
-    projectName: rw.projectName,
-  });
+  const markdown = metadataMarkdown({ ...rw, topicPages, old: rw.metadataOld, nowIso, outputDir: plan.outputDir });
   const rebuilt = decideMetadataPage({
     markdown,
     factsDigest: rw.factsDigest,
@@ -705,7 +709,7 @@ export function recomputeRepoWikiMetadataPage(plan, opts = {}) {
 function buildRepoWikiPlan(opts) {
   const {
     snapshot, facts, factsDigest, config, mode, overwriteUserModified, nowIso,
-    projectName, catalogInfo, structuralChange,
+    projectName, catalogInfo, structuralChange, gitBranch,
   } = opts;
   const manifestResult = opts.manifestResult ?? { status: 'missing', manifest: null };
   const oldManifest = manifestResult.status === 'ok' ? manifestResult.manifest : null;
@@ -733,6 +737,8 @@ function buildRepoWikiPlan(opts) {
   };
   const specsInfo = buildRepoWikiSpecs({ snapshot, facts, factsDigest, config, catalogInfo, projectName, oldManifest });
   const origin = specsInfo.origin;
+  const adoptNative = config.outputDir === DEFAULT_OUTPUT_DIR && origin === 'imported' &&
+    catalogInfo?.exported && catalogInfo.dir === config.outputDir && !oldById.has(METADATA_ID);
   const budget = { left: config.maxModelPagesPerRun };
   const topicPages = [];
   for (const spec of specsInfo.specs) {
@@ -757,7 +763,7 @@ function buildRepoWikiPlan(opts) {
         existing,
         mode,
         overwriteUserModified,
-        modelEnabled,
+        modelEnabled: modelEnabled && !adoptNative,
         origin,
         config,
         oldManifest,
@@ -783,6 +789,7 @@ function buildRepoWikiPlan(opts) {
     origin,
     catalogInfo: catalogInfo ?? null,
     outputDir: config.outputDir,
+    gitBranch,
     factsDigest,
   });
   const pages = [...topicPages, metadataPage];
@@ -820,6 +827,7 @@ function buildRepoWikiPlan(opts) {
       origin,
       catalogInfo: catalogInfo ?? null,
       projectName: projectName ?? facts.projectName,
+      gitBranch,
       nowIso,
       factsDigest,
       metadataExisting: metaExisting,

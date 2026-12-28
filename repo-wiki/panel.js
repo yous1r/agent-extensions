@@ -1914,13 +1914,21 @@ function createPanelController(props, panelVisibleAccessor) {
     if (preview === null || activeJobId() !== null || submitting()) return;
     const result = preview.result || {};
     const pages = Array.isArray(result.pages) ? result.pages : [];
-    const changed = pages.filter((p) => p.action === 'create' || p.action === 'update');
+    const writes = pages.filter((p) => p.action === 'create' || p.action === 'update');
+    const changed = writes.filter((p) => p.kind !== 'artifact');
     const createCount = changed.filter((p) => p.action === 'create').length;
     const updateCount = changed.filter((p) => p.action === 'update').length;
     const overwriteCount = changed.filter((p) => p.overwrite === true).length;
+    const manifestLocation = result.outputDir === DEFAULT_CONFIG_UI.outputDir
+      ? '宿主项目状态中的受管清单'
+      : 'Wiki 受管清单';
     const lines = [
-      `将应用 ${changed.length} 页（新增 ${createCount} / 更新 ${updateCount}）并更新 manifest.json；不执行 git 提交。`,
+      `将应用 ${changed.length} 页（新增 ${createCount} / 更新 ${updateCount}）并更新${manifestLocation}；不执行 Git 提交。`,
     ];
+    if (writes.some((p) => p.kind === 'artifact')) lines.push('将写入主题元数据 meta/repowiki-metadata.json。');
+    if (result.cleanupLegacyManifest === true) {
+      lines.push('应用完成后，将尝试移除内容未变且归属本插件的旧 manifest.json。');
+    }
     if (overwriteCount > 0) lines.push(`其中 ${overwriteCount} 页为显式覆盖手改/同名文件。`);
     if (Array.isArray(overwritePageIds) && overwritePageIds.length > 0) {
       const files = pages.filter((p) => overwritePageIds.includes(p.id)).map((p) => p.file);

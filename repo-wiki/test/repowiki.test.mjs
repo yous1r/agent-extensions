@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createFakeProject } from './helpers.mjs';
+import { createFakeProject, sha256Hex } from './helpers.mjs';
 import {
   applyPreview,
   flowFiles,
@@ -24,6 +24,7 @@ import {
 import { scanProject } from '../lib/scan.mjs';
 import { computeFactsDigest, extractFacts } from '../lib/facts.mjs';
 import { REPOWIKI_META_FILE } from '../lib/paths.mjs';
+import { NATIVE_MANIFEST_STATE_KEY } from '../lib/jobs.mjs';
 
 const RW_DIR = '.qoder/repowiki/zh';
 const TS = '2026-12-27T07:32:47Z';
@@ -189,6 +190,8 @@ test('RepoWiki 页面包装与元数据渲染：cite 引用块/自动目录/重�
   assert.match(wrapped, /## 目录\n\n1\. \[引言\]\(#引言\)\n2\. \[附录：Schema 速查表\]\(#附录schema-速查表\)/);
   assert.equal(headingAnchor('附录：插件清单 Schema 速查表'), '附录插件清单-schema-速查表');
   assert.equal(wrapped.split('# 项目概览与核心概念').length - 1, 1);
+  assert.equal(wrapRepoWikiMarkdown({ title: '空项目', markdown: '无源码。' }),
+    '# 空项目\n\n<cite>\n**本文档引用的文件**\n</cite>\n\n## 目录\n\n1. [概述](#概述)\n\n## 概述\n\n无源码。\n');
 
   const specs = [
     { id: 'topic:a', catalogId: 'cat-a', title: '项目概览', description: 'overview', parentId: null, depth: 0, order: 0, sourcePaths: ['package.json'], present: true, action: 'unchanged' },
@@ -207,7 +210,10 @@ test('RepoWiki 页面包装与元数据渲染：cite 引用块/自动目录/重�
     specs, existingRaw: null, existingText: null, origin: 'derived', nowIso: '2026-12-28T00:00:00Z', projectName: 'demo',
   });
   const freshObj = JSON.parse(fresh);
-  assert.equal(freshObj.workbench.catalogOrigin, 'derived');
+  assert.deepEqual(Object.keys(freshObj), ['wiki_repo', 'wiki_catalogs', 'wiki_items', 'knowledge_relations']);
+  assert.equal(Object.hasOwn(freshObj.wiki_catalogs[1], 'order'), false);
+  assert.equal(freshObj.wiki_repo.last_commit_id, '');
+  assert.equal(freshObj.wiki_repo.last_commit_update, '');
   assert.equal(freshObj.wiki_catalogs.length, 2);
   assert.equal(freshObj.wiki_catalogs[0].dependent_files, 'package.json');
   assert.equal(freshObj.wiki_catalogs[1].progress_status, 'pending');
@@ -280,7 +286,8 @@ test('RepoWiki 派生布局：静态主题目录/元数据生成、应用写入�
   );
   assert.ok(gen.staged[REPOWIKI_META_FILE]);
   const meta = JSON.parse(gen.staged[REPOWIKI_META_FILE]);
-  assert.equal(meta.workbench.catalogOrigin, 'derived');
+  assert.equal('workbench' in meta, false);
+  assert.equal(meta.wiki_repo.recovery_checkpoint, 'wiki_generation_completed');
   assert.deepEqual(meta.wiki_catalogs.map((c) => c.name), ['项目概览与核心概念', '技术栈与依赖', '项目结构与模块', '快速开始指南', '源码文件索引', '测试与调试']);
   assert.equal(meta.wiki_repo.progress_status, 'completed');
   assert.equal(meta.wiki_repo.wiki_present_status, 'COMPLETED');
@@ -295,6 +302,9 @@ test('RepoWiki 派生布局：静态主题目录/元数据生成、应用写入�
   assert.equal(applied.result.applied.length, 7);
   assert.equal(fake.files.has(`${RW_DIR}/content/项目概览与核心概念.md`), true);
   assert.equal(fake.files.has(`${RW_DIR}/meta/repowiki-metadata.json`), true);
+  assert.deepEqual([...fake.files.keys()].filter((p) => p.startsWith(`${RW_DIR}/`)).sort(),
+    Object.keys(gen.staged).filter((p) => p.startsWith('content/') || p === REPOWIKI_META_FILE).sort().map((p) => `${RW_DIR}/${p}`));
+  assert.ok(fake.stateStore.has(NATIVE_MANIFEST_STATE_KEY));
   const manifest = parseWikiManifest(fake, config);
   assert.equal(manifest.pages.length, 7);
   const artifact = manifest.pages.find((p) => p.file === REPOWIKI_META_FILE);
@@ -521,6 +531,199 @@ test('RepoWiki 导入页：预算 deferred、模型留空保留旧页、结构�
   }
 });
 
+test('旧版默认布局：预览迁移派生元数据与清单，成功后移除旧插件清单且保持派生模式', async () => {
+  const config = rwConfig();
+  const fake = createFakeProject(flowFiles());
+  const services = makeServices().services;
+  const orig = await generatePreview({ fake, config, services });
+  await applyPreview({ fake, config, staged: orig.staged });
+  const manifest = parseWikiManifest(fake, config);
+  const metaPath = `${RW_DIR}/${REPOWIKI_META_FILE}`;
+  const legacyPath = `${RW_DIR}/manifest.json`;
+  const meta = JSON.parse(fake.files.get(metaPath).text);
+  meta.workbench = { catalogOrigin: 'derived' };
+  meta.wiki_catalogs.forEach((row, i) => { row.order = i; });
+  const legacyMeta = JSON.stringify(meta);
+  const metaEntry = manifest.pages.find((p) => p.file === REPOWIKI_META_FILE);
+  fake.setFile(metaPath, legacyMeta);
+  metaEntry.contentHash = sha256Hex(legacyMeta);
+  metaEntry.bytes = Buffer.byteLength(legacyMeta);
+  const legacyText = JSON.stringify(manifest);
+  fake.setFile(legacyPath, legacyText);
+  await fake.project.state.delete(NATIVE_MANIFEST_STATE_KEY);
+
+  const preview = await generatePreview({ fake, config, services });
+  assert.equal(preview.result.repoWiki.origin, 'derived');
+  assert.equal(fake.files.get(legacyPath).text, legacyText);
+  assert.equal(fake.files.get(metaPath).text, legacyMeta);
+  assert.equal('workbench' in JSON.parse(preview.staged[REPOWIKI_META_FILE]), false);
+  fake.setFile(legacyPath, `${legacyText}\n`);
+  await assert.rejects(applyPreview({ fake, config, staged: preview.staged }), { code: 'PREVIEW_OUTDATED' });
+  assert.equal(fake.stateStore.has(NATIVE_MANIFEST_STATE_KEY), false);
+  fake.setFile(legacyPath, legacyText);
+  const applied = await applyPreview({ fake, config, staged: preview.staged });
+  assert.equal(applied.result.conflicts.length, 0);
+  assert.equal(fake.files.has(legacyPath), false);
+  const upgraded = JSON.parse(fake.files.get(metaPath).text);
+  assert.deepEqual(upgraded.wiki_catalogs.map((r) => r.id), meta.wiki_catalogs.map((r) => r.id));
+  assert.equal(upgraded.wiki_catalogs.some((r) => Object.hasOwn(r, 'order')), false);
+  const next = await generatePreview({ fake, config, services });
+  assert.equal(next.result.repoWiki.origin, 'derived');
+  assert.deepEqual(next.staged, {});
+});
+
+async function seedLegacyManifest() {
+  const config = rwConfig();
+  const fake = createFakeProject(flowFiles());
+  const services = makeServices().services;
+  const preview = await generatePreview({ fake, config, services });
+  await applyPreview({ fake, config, staged: preview.staged });
+  const legacyPath = `${RW_DIR}/manifest.json`;
+  const legacyText = JSON.stringify(parseWikiManifest(fake, config));
+  fake.setFile(legacyPath, legacyText);
+  await fake.project.state.delete(NATIVE_MANIFEST_STATE_KEY);
+  return { config, fake, services, legacyPath, legacyText };
+}
+
+test('旧清单清理失败仍保留原文件与宿主状态，后续应用可重试', async () => {
+  const { config, fake, services, legacyPath, legacyText } = await seedLegacyManifest();
+  const preview = await generatePreview({ fake, config, services });
+  assert.deepEqual(Object.keys(preview.staged).sort(), ['_preview.json', 'manifest.json']);
+  const deleteFile = fake.project.deleteFile;
+  fake.project.deleteFile = async (rel, opts) => {
+    if (rel !== legacyPath) return deleteFile(rel, opts);
+    assert.equal((await fake.project.state.get(NATIVE_MANIFEST_STATE_KEY)).legacyHash, sha256Hex(legacyText));
+    throw Object.assign(new Error('simulated cleanup failure'), { code: 'PLUGIN_PROJECT_IO' });
+  };
+  const first = await applyPreview({ fake, config, staged: preview.staged });
+  assert.equal(first.result.consumed, true);
+  assert.ok(first.result.warnings.includes('legacy-manifest-cleanup-failed:PLUGIN_PROJECT_IO'));
+  assert.equal(fake.files.get(legacyPath).text, legacyText);
+  assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+
+  fake.project.deleteFile = deleteFile;
+  const retry = await generatePreview({ fake, config, services });
+  assert.deepEqual(Object.keys(retry.staged).sort(), ['_preview.json', 'manifest.json']);
+  const second = await applyPreview({ fake, config, staged: retry.staged });
+  assert.equal(second.result.consumed, true);
+  assert.equal(fake.files.has(legacyPath), false);
+  assert.deepEqual((await generatePreview({ fake, config, services })).staged, {});
+});
+
+test('默认布局局部写入失败后可重试；再次应用后新改动的旧清单不清理', async () => {
+  const { config, fake, services, legacyPath, legacyText } = await seedLegacyManifest();
+  fake.setFile('src/index.ts', 'export const changed = 1;\n');
+  const preview = await generatePreview({ fake, config, services });
+  const overview = preview.result.pages.find((p) => p.id === 'overview');
+  assert.equal(overview.action, 'update');
+  fake.failWrites.add(`${RW_DIR}/${overview.file}`);
+  const first = await applyPreview({ fake, config, staged: preview.staged });
+  assert.equal(first.result.consumed, false);
+  assert.deepEqual(first.result.failedPages.map((p) => p.file), [overview.file]);
+  assert.equal(parseWikiManifest(fake, config).incompleteApply, true);
+  assert.equal(fake.files.get(legacyPath).text, legacyText);
+
+  // 在最终项目状态已写入、旧清单尚未清理时模拟外部编辑。
+  fake.failWrites.clear();
+  const setState = fake.project.state.set;
+  fake.project.state.set = async (key, value) => {
+    await setState(key, value);
+    if (key === NATIVE_MANIFEST_STATE_KEY && !JSON.parse(value.text).incompleteApply) {
+      fake.setFile(legacyPath, `${legacyText}\n`);
+    }
+  };
+  const second = await applyPreview({ fake, config, staged: preview.staged });
+  assert.equal(second.result.consumed, true);
+  assert.ok(second.result.applied.some((p) => p.file === overview.file));
+  assert.ok(second.result.alreadyApplied.length > 0);
+  assert.ok(second.result.warnings.includes('legacy-manifest-modified'));
+  assert.equal(fake.files.get(legacyPath).text, `${legacyText}\n`);
+  assert.equal(fake.deletes.some((d) => d.rel === legacyPath), false);
+  assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+});
+
+test('切换输出目录不会串用默认布局清单，也不会迁移自定义目录清单', async () => {
+  const fake = createFakeProject(flowFiles());
+  const services = makeServices().services;
+  const nativeConfig = rwConfig();
+  const preview = await generatePreview({ fake, config: nativeConfig, services });
+  await applyPreview({ fake, config: nativeConfig, staged: preview.staged });
+  const nativeState = await fake.project.state.get(NATIVE_MANIFEST_STATE_KEY);
+  for (const outputDir of ['docs/repo-wiki', 'docs/repowiki/zh']) {
+    const config = rwConfig({ outputDir });
+    assert.equal((await queryStatus({ fake, config })).freshness, 'not-generated');
+    await assert.rejects(applyPreview({ fake, config, staged: preview.staged }), { code: 'OUTPUT_DIR_CHANGED' });
+    const custom = await generatePreview({ fake, config, services });
+    await applyPreview({ fake, config, staged: custom.staged });
+    assert.ok(fake.files.has(`${outputDir}/manifest.json`));
+    assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
+    assert.deepEqual(await fake.project.state.get(NATIVE_MANIFEST_STATE_KEY), nativeState);
+  }
+  assert.equal(fake.files.has(`${RW_DIR}/manifest.json`), false);
+  assert.deepEqual(parseWikiManifest(fake, nativeConfig), JSON.parse(nativeState.text));
+});
+
+test('首次接管不重写原生元数据，即使其中有未生成页或额外字段', async () => {
+  const config = rwConfig({ model: 'provider/model' });
+  const fixture = importedFixture();
+  fixture.meta.wiki_catalogs[2].progress_status = 'pending';
+  fixture.meta.wiki_repo.recovery_checkpoint = 'custom-checkpoint';
+  const metaPath = `${RW_DIR}/${REPOWIKI_META_FILE}`;
+  fixture.files[metaPath] = `${JSON.stringify(fixture.meta, null, 4)}\r\n`;
+  delete fixture.files[`${RW_DIR}/content/快速开始.md`];
+  const fake = createFakeProject(fixture.files);
+  const services = makeServices();
+  const gen = await generatePreview({ fake, config, services: services.services });
+  assert.deepEqual(Object.keys(gen.staged).sort(), ['_preview.json', 'manifest.json']);
+  assert.equal(services.requests.length, 0);
+  await applyPreview({ fake, config, staged: gen.staged });
+  assert.equal(fake.files.get(metaPath).text, fixture.files[metaPath]);
+  assert.deepEqual(fake.writes, []);
+});
+
+test('真实 Qoder 导出：新生成的元数据字段、层级和页面包装与样本一致', async (t) => {
+  const root = fileURLToPath(new URL('../../.qoder/repowiki/zh/', import.meta.url));
+  let sample;
+  try {
+    sample = JSON.parse(readFileSync(join(root, REPOWIKI_META_FILE), 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    t.skip('本地没有 Qoder 导出样本');
+    return;
+  }
+  const fake = createFakeProject(flowFiles());
+  const config = rwConfig({ model: 'provider/model' });
+  const services = makeServices({ complete: repoWikiModelResponse }).services;
+  const gen = await generatePreview({ fake, config, services });
+  const meta = JSON.parse(gen.staged[REPOWIKI_META_FILE]);
+  const keys = (obj) => Object.keys(obj).sort();
+  assert.deepEqual(keys(meta), keys(sample));
+  assert.deepEqual(keys(meta.wiki_repo), keys(sample.wiki_repo));
+  assert.equal(meta.wiki_repo.recovery_checkpoint, sample.wiki_repo.recovery_checkpoint);
+  const topics = parseTopicCatalog(meta, RW_DIR);
+  assert.ok(topics.some((p) => p.parentId));
+  const rows = new Map(meta.wiki_catalogs.map((r) => [r.id, r]));
+  const items = new Map(meta.wiki_items.map((r) => [r.id, r]));
+  for (const { file, title, catalogId, depth } of topics) {
+    const row = rows.get(catalogId);
+    const item = items.get(catalogId);
+    assert.deepEqual(keys(row), keys(sample.wiki_catalogs.find((c) => Boolean(c.parent_id) === Boolean(row.parent_id))));
+    assert.deepEqual(keys(item), keys(sample.wiki_items[0]));
+    assert.equal(item.catalog_id, row.id);
+    assert.equal(item.repo_id, meta.wiki_repo.id);
+    if (depth) assert.equal(row.layer_level, depth);
+    const page = gen.staged[file];
+    assert.equal(page.split('\n')[0], `# ${title}`);
+    assert.match(page, /\n\n<cite>\n\*\*本文档引用的文件\*\*\n[\s\S]*?<\/cite>\n\n## 目录\n\n1\. \[.+\]\(#.+\)/);
+  }
+  assert.equal(meta.knowledge_relations.length, topics.filter((p) => p.parentId).length);
+  for (const rel of meta.knowledge_relations) {
+    assert.deepEqual(keys(rel), keys(sample.knowledge_relations[0]));
+    assert.equal(rel.relationship_type, 'PARENT_CHILD');
+    assert.equal(rows.get(rel.target_id).parent_id, rel.source_id);
+  }
+});
+
 test('真实 Qoder 导出：接管完整主题树时不重写原始文件', async (t) => {
   const root = fileURLToPath(new URL('../../.qoder/repowiki/zh/', import.meta.url));
   let metaText;
@@ -553,7 +756,8 @@ test('真实 Qoder 导出：接管完整主题树时不重写原始文件', asyn
   const applied = await applyPreview({ fake, config, staged: gen.staged });
   assert.equal(applied.result.adopted.length, status.pages.length + 1);
   assert.equal(applied.result.conflicts.length, 0);
-  assert.deepEqual(fake.writes.map((w) => w.rel), [RW_DIR + '/manifest.json']);
+  assert.deepEqual(fake.writes, []);
+  assert.ok(fake.stateStore.has(NATIVE_MANIFEST_STATE_KEY));
   for (const [file, text] of Object.entries(files)) assert.equal(fake.files.get(file).text, text, file);
   assert.equal((await queryStatus({ fake, config })).freshness, 'fresh');
 });

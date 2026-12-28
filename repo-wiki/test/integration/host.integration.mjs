@@ -3,7 +3,7 @@
  * 运行：npm run test:host （在 repo-wiki 插件目录；需本地已构建 Workbench 依赖与 host-core 二进制）
  */
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -449,7 +449,7 @@ test('repo-wiki 插件：默认 RepoWiki 布局下 status → generate 预览 �
   );
   assert.equal(stagedMeta.status, 200);
   const stagedMetaObj = await stagedMeta.json();
-  assert.equal(stagedMetaObj.workbench.catalogOrigin, 'derived');
+  assert.deepEqual(Object.keys(stagedMetaObj).sort(), ['knowledge_relations', 'wiki_catalogs', 'wiki_items', 'wiki_repo']);
   assert.ok(stagedMetaObj.wiki_catalogs.some((c) => c.name === '项目概览与核心概念'));
   const stagedPage = await fetch(
     `${baseUrl}/api/plugins/repo-wiki/projects/jobs/${gen.jobId}/staged?path=${encodeURIComponent('content/项目概览与核心概念.md')}`,
@@ -473,19 +473,32 @@ test('repo-wiki 插件：默认 RepoWiki 布局下 status → generate 预览 �
   assert.equal(applySnap1.result.consumed, true);
   assert.equal(applySnap1.result.conflicts.length, 0);
   const wikiDir = join(project, '.qoder', 'repowiki', 'zh');
-  assert.equal(existsSync(join(wikiDir, 'manifest.json')), true);
+  assert.deepEqual(readdirSync(wikiDir).sort(), ['content', 'meta']);
   assert.equal(existsSync(join(wikiDir, 'meta', 'repowiki-metadata.json')), true);
   assert.equal(existsSync(join(wikiDir, 'content', '项目概览与核心概念.md')), true);
-  const manifest = JSON.parse(readFileSync(join(wikiDir, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.pages.some((p) => p.file === 'meta/repowiki-metadata.json' && p.kind === 'artifact'), true);
-  assert.equal(manifest.pages.every((p) => p.kind === 'artifact' || Number.isInteger(p.depth)), true);
+  const projectsDir = join(root, 'plugin-jobs', 'repo-wiki', 'projects');
+  const projectKeys = readdirSync(projectsDir);
+  assert.equal(projectKeys.length, 1);
+  const state = JSON.parse(readFileSync(join(projectsDir, projectKeys[0], 'state', 'repowiki-manifest.json'), 'utf8'));
+  assert.equal(state.schemaVersion, 1);
+  const manifest = JSON.parse(state.text);
+  assert.ok(manifest.pages.some((p) => p.file === 'meta/repowiki-metadata.json' && p.kind === 'artifact'));
+  assert.ok(manifest.pages.every((p) => p.kind === 'artifact' || Number.isInteger(p.depth)));
 
   const fresh = await queryStatus();
+  assert.equal(fresh.manifestStatus, 'ok');
   assert.equal(fresh.freshness, 'fresh');
   assert.ok(fresh.pages.length >= 6);
   assert.equal(fresh.pages.every((p) => p.status === 'fresh'), true);
+  assert.ok(fresh.pages.some((p) => p.kind === 'artifact' && p.file === 'meta/repowiki-metadata.json'));
   const navPages = fresh.pages.filter((p) => p.kind !== 'artifact');
-  assert.ok(navPages.some((p) => Number.isInteger(p.depth) && Number.isInteger(p.order)));
+  assert.ok(navPages.length > 0);
+  // The model-free fixture generates only top-level fact pages.
+  for (const page of navPages) {
+    assert.equal(page.depth, 0, page.file);
+    assert.equal(page.parentId, undefined, page.file);
+    assert.ok(Number.isInteger(page.order), page.file);
+  }
 
   // 源码变化 → stale → 增量生成只更新受影响主题与元数据
   writeFileSync(join(project, 'src', 'index.ts'), 'export const value = 2;\nexport const extra = 3;\n');

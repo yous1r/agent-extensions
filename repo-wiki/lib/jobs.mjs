@@ -30,7 +30,7 @@ import {
   loadExcerpts,
   mergeUsage,
 } from './generate.mjs';
-import { MAX_SOURCE_READ_BYTES, REPOWIKI_META_FILE, RepoWikiError, assertSafeManagedFile, joinPosix, normalizeRelPath } from './paths.mjs';
+import { DEFAULT_OUTPUT_DIR, MAX_SOURCE_READ_BYTES, REPOWIKI_META_FILE, RepoWikiError, assertSafeManagedFile, joinPosix, normalizeRelPath } from './paths.mjs';
 import { readTopicCatalog } from './repowiki.mjs';
 import { canonicalJson, isRecord, utf8Bytes } from './util.mjs';
 
@@ -39,6 +39,7 @@ const STATUS_READ_BUDGET_BYTES = 2 * 1024 * 1024;
 const STATUS_READ_BUDGET_PAGES = 16;
 const PREVIEW_BASELINE_MAX_BYTES = 384 * 1024;
 const HEX_HASH = /^[a-f0-9]{64}$/;
+export const NATIVE_MANIFEST_STATE_KEY = 'repowiki-manifest';
 
 function sourceEntries(entries) {
   return entries.map((e) => [e.path, e.type, e.type === 'file' ? e.size ?? null : null, e.type === 'file' ? e.mtimeMs ?? null : null]);
@@ -54,7 +55,7 @@ async function gitSourcePaths(project, outputDir, signal) {
         if (shouldTrackPath(path, outputDir)) paths.add(path);
       } catch { /* ignore paths outside the scan */ }
     }
-    return { paths: [...paths].sort(), truncated: git?.truncated === true };
+    return { paths: [...paths].sort(), truncated: git?.truncated === true, branch: git?.branch };
   } catch (err) {
     if (isAbortError(err, signal)) throw err;
     return { paths: [], truncated: false };
@@ -82,7 +83,7 @@ function projectNameOf(projectPath) {
   return parts.length > 0 ? parts[parts.length - 1] : '';
 }
 
-async function readManifest(project, outputDir, signal) {
+async function readFileManifest(project, outputDir, signal) {
   const rel = joinPosix(outputDir, 'manifest.json');
   let res;
   try {
@@ -96,7 +97,50 @@ async function readManifest(project, outputDir, signal) {
     }
     throw err;
   }
-  return { ...parseManifest(res.text), fingerprint: hashContent(res.text) };
+  const parsed = parseManifest(res.text);
+  const owned = parsed.status === 'ok' && JSON.parse(res.text).generator?.pluginId === 'repo-wiki';
+  return { ...parsed, fingerprint: hashContent(res.text), owned };
+}
+
+async function readManifest(project, outputDir, signal) {
+  if (outputDir !== DEFAULT_OUTPUT_DIR) return readFileManifest(project, outputDir, signal);
+  const stored = await project.state.get(NATIVE_MANIFEST_STATE_KEY);
+  if (stored === null || stored === undefined) {
+    const legacy = await readFileManifest(project, outputDir, signal);
+    if (legacy.status === 'ok' && !legacy.owned) return { status: 'missing', manifest: null };
+    return { ...legacy, legacyHash: legacy.owned ? legacy.fingerprint : null, migrateLegacy: legacy.owned === true };
+  }
+  if (!isRecord(stored) || stored.schemaVersion !== 1 || typeof stored.text !== 'string') {
+    return { status: 'corrupt', manifest: null, error: '宿主 Wiki 受管清单无效' };
+  }
+  const legacyHash = typeof stored.legacyHash === 'string' && HEX_HASH.test(stored.legacyHash) ? stored.legacyHash : null;
+  let legacy = null;
+  try {
+    if (legacyHash) legacy = await readFileManifest(project, outputDir, signal);
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
+    // Once migrated, an unreadable legacy copy must not block the authoritative state.
+  }
+  return {
+    ...parseManifest(stored.text), fingerprint: hashContent(stored.text), legacyHash,
+    migrateLegacy: legacy?.owned === true && legacy.fingerprint === legacyHash,
+  };
+}
+
+async function readProjectTopicCatalog(project, outputDir, signal, manifest = null) {
+  return readTopicCatalog(project, outputDir, signal, manifest, async () => {
+    const stored = await project.state.get(NATIVE_MANIFEST_STATE_KEY);
+    return stored?.schemaVersion === 1 && typeof stored.text === 'string' ? parseManifest(stored.text).manifest : null;
+  });
+}
+
+async function persistManifest(project, outputDir, text, legacyHash, signal) {
+  if (signal?.aborted) throw new RepoWikiError('ABORTED', '应用已取消');
+  if (outputDir === DEFAULT_OUTPUT_DIR) {
+    await project.state.set(NATIVE_MANIFEST_STATE_KEY, { schemaVersion: 1, text, legacyHash: legacyHash ?? null });
+    return;
+  }
+  await project.writeText(joinPosix(outputDir, 'manifest.json'), text, { scopeDir: outputDir, maxBytes: MANIFEST_MAX_BYTES, signal });
 }
 
 async function readExistingOutputs(project, outputDir, files, signal) {
@@ -174,7 +218,7 @@ export async function runGenerate(jobCtx, services) {
     warnings.push(`manifest-${manifestResult.status}`);
   }
   const catalogInfo = config.repoWikiLayout === true
-    ? await readTopicCatalog(project, outputDir, signal)
+    ? await readProjectTopicCatalog(project, outputDir, signal, manifestResult.manifest)
     : null;
   if (catalogInfo !== null && catalogInfo.source === 'none') warnings.push('repowiki-catalog-none');
   if (catalogInfo !== null && catalogInfo.source === 'imported') warnings.push('repowiki-catalog-imported');
@@ -223,6 +267,7 @@ export async function runGenerate(jobCtx, services) {
     existingOutputs,
     catalogInfo,
     structuralChange,
+    gitBranch: git.branch,
     mode,
     overwriteUserModified,
     nowIso,
@@ -352,7 +397,7 @@ export async function runGenerate(jobCtx, services) {
   const sourceVersion = hashContent(JSON.stringify(baseline));
   const refreshBaseline = !baseline.treeTruncated && (prevSnap?.sourceVersion !== sourceVersion || prevSnap?.incomplete || plan.oldManifest?.incompleteApply) &&
     plan.pages.every((p) => !['skip-user-modified', 'failed'].includes(p.action));
-  if (stagedFiles.length > 0 || manifestChanged || refreshBaseline) {
+  if (stagedFiles.length > 0 || manifestChanged || refreshBaseline || manifestResult.migrateLegacy) {
     const serialized = serializeManifest(draft);
     await jobCtx.stageFile('manifest.json', serialized);
     stagedFiles.push('manifest.json');
@@ -372,6 +417,7 @@ export async function runGenerate(jobCtx, services) {
       generatedAt: nowIso,
       pluginVersion: PLUGIN_VERSION,
       baseManifestHash: manifestResult.fingerprint ?? null,
+      ...(manifestResult.migrateLegacy ? { legacyManifestHash: manifestResult.legacyHash } : {}),
       baseline,
       pages: plan.pages
         .filter((p) => p.action === 'create' || p.action === 'update' || p.adopt === true)
@@ -422,6 +468,7 @@ export async function runGenerate(jobCtx, services) {
     usage,
     manifestStatus: manifestResult.status,
     manifestChanged,
+    ...(manifestResult.migrateLegacy ? { cleanupLegacyManifest: true } : {}),
     ...(config.repoWikiLayout === true ? { repoWiki: { origin: plan.repoWiki?.origin ?? null, metadataFile: REPOWIKI_META_FILE } } : {}),
     warnings: [...new Set(warnings)],
   };
@@ -451,6 +498,9 @@ function validatePreviewMeta(raw) {
   if (!Array.isArray(raw.deletions)) throw new RepoWikiError('INVALID_PREVIEW', '预览元数据缺少 deletions');
   if (raw.baseManifestHash !== undefined && raw.baseManifestHash !== null && !HEX_HASH.test(raw.baseManifestHash)) {
     throw new RepoWikiError('INVALID_PREVIEW', '预览清单指纹无效');
+  }
+  if (raw.legacyManifestHash !== undefined && (typeof raw.legacyManifestHash !== 'string' || !HEX_HASH.test(raw.legacyManifestHash))) {
+    throw new RepoWikiError('INVALID_PREVIEW', '预览旧清单指纹无效');
   }
   if (raw.baseline !== undefined && (decodeSnapshotState({ schemaVersion: 1, ...raw.baseline }, raw.outputDir) === null ||
     utf8Bytes(JSON.stringify(raw.baseline)) > PREVIEW_BASELINE_MAX_BYTES)) {
@@ -618,7 +668,7 @@ export async function runApply(jobCtx) {
   const adopted = [];
   const adoptionPlans = previewMeta.pages.filter((p) => p.action === 'adopt');
   if (adoptionPlans.length > 0) {
-    const catalog = config.repoWikiLayout ? await readTopicCatalog(project, outputDir, signal) : null;
+    const catalog = config.repoWikiLayout ? await readProjectTopicCatalog(project, outputDir, signal, oldManifest) : null;
     const byFile = new Map((catalog?.topics ?? []).map((t) => [t.file, t.id]));
     for (const item of adoptionPlans) {
       const entry = draftByFile.get(item.file);
@@ -702,11 +752,7 @@ export async function runApply(jobCtx) {
     const pages = [...workingEntries.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const manifestObj = normalizeManifest({ ...baseMeta, incompleteApply: true, pages });
     const text = serializeManifest(manifestObj);
-    await project.writeText(joinPosix(outputDir, 'manifest.json'), text, {
-      scopeDir: outputDir,
-      maxBytes: MANIFEST_MAX_BYTES,
-      signal,
-    });
+    await persistManifest(project, outputDir, text, oldManifestResult.legacyHash, signal);
   }
 
   async function writePage(planPage) {
@@ -838,11 +884,21 @@ export async function runApply(jobCtx) {
   });
   const finalText = serializeManifest(finalManifest);
   jobCtx.progress({ phase: 'manifest', done: 0, total: 1 });
-  await project.writeText(joinPosix(outputDir, 'manifest.json'), finalText, {
-    scopeDir: outputDir,
-    maxBytes: MANIFEST_MAX_BYTES,
-    signal,
-  });
+  await persistManifest(project, outputDir, finalText, oldManifestResult.legacyHash, signal);
+  // The legacy copy is disposable only after the authoritative state is committed.
+  if (!incomplete && oldManifestResult.legacyHash && previewMeta.legacyManifestHash === oldManifestResult.legacyHash) {
+    try {
+      const legacy = await readFileManifest(project, outputDir, signal);
+      if (legacy.owned && legacy.fingerprint === oldManifestResult.legacyHash) {
+        await project.deleteFile(joinPosix(outputDir, 'manifest.json'), { scopeDir: outputDir });
+      } else if (legacy.status !== 'missing') {
+        warnings.push('legacy-manifest-modified');
+      }
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      warnings.push(`legacy-manifest-cleanup-failed:${errorCodeOf(err)}`);
+    }
+  }
   jobCtx.progress({ phase: 'manifest', done: 1, total: 1 });
 
   // 保存扫描快照（供 status 快速过期判断）
@@ -997,7 +1053,7 @@ export async function runStatus(queryCtx) {
   const manifestResult = await readManifest(project, outputDir, signal);
   if (manifestResult.status === 'missing') {
     if (config.repoWikiLayout === true) {
-      const catalog = await readTopicCatalog(project, outputDir, signal);
+      const catalog = await readProjectTopicCatalog(project, outputDir, signal);
       if (catalog.source === 'imported' && Array.isArray(catalog.topics)) {
         const importedPages = [];
         for (const t of catalog.topics) {
@@ -1172,7 +1228,7 @@ export async function runStatus(queryCtx) {
   const pendingPages = manifest.pendingPages ?? [];
   const importedSources = new Map();
   if (changedPaths.size > 0 && config.repoWikiLayout && manifest.pages.some((p) => p.id.startsWith('topic:'))) {
-    const catalog = await readTopicCatalog(project, outputDir, signal);
+    const catalog = await readProjectTopicCatalog(project, outputDir, signal, manifest);
     for (const topic of catalog.topics ?? []) importedSources.set(topic.id, topic.sourcePaths);
   }
   for (const page of manifest.pages) {

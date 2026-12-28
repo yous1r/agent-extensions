@@ -116,7 +116,7 @@ export function parseTopicCatalog(raw, outputDir) {
  * 返回 { source: 'imported' | 'derived' | 'none', dir, raw, text, exported, topics }。
  * source=derived 表示上次由本插件按代码派生写入（本轮重新派生，raw/text 仅用于稳定性复用）。
  */
-export async function readTopicCatalog(project, outputDir, signal) {
+export async function readTopicCatalog(project, outputDir, signal, manifest = null, readNativeManifest) {
   const dirs = [...new Set([outputDir, REPOWIKI_ROOT])];
   for (const dir of dirs) {
     let res;
@@ -135,7 +135,10 @@ export async function readTopicCatalog(project, outputDir, signal) {
       continue;
     }
     if (!isRecord(raw)) continue;
-    if (raw.workbench?.catalogOrigin === 'derived') {
+    const owner = dir === outputDir ? manifest : await readNativeManifest?.();
+    const derived = owner?.pages?.some((p) =>
+      p.id === METADATA_ID && p.file === REPOWIKI_META_FILE && p.generatedBy === 'static');
+    if (derived || raw.workbench?.catalogOrigin === 'derived') {
       return { source: 'derived', dir, raw, text, exported: false, topics: null };
     }
     const topics = parseTopicCatalog(raw, outputDir);
@@ -314,10 +317,9 @@ export function renderCiteBlock(sources) {
   const list = [...new Set((Array.isArray(sources) ? sources : [])
     .map((s) => (typeof s === 'string' ? s : s?.path))
     .filter((p) => typeof p === 'string' && p !== ''))].slice(0, 80);
-  if (list.length === 0) return '';
   return [
     '<cite>',
-    '**本文引用的文件**',
+    '**本文档引用的文件**',
     ...list.map((p) => `- [${mdLabel(p)}](file://${mdPath(p)})`),
     '</cite>',
   ].join('\n');
@@ -375,14 +377,17 @@ export function wrapRepoWikiMarkdown({ title, markdown, sources }) {
   }
   lines = stripExistingToc(lines);
   body = lines.join('\n').trim();
-  const headings = extractHeadings(body, 2);
-  const cite = renderCiteBlock(sources);
-  const parts = [`# ${cleanTitle}`];
-  if (cite !== '') parts.push(cite);
-  if (headings.length > 0) {
-    parts.push(['## 目录', '', ...headings.map((h, i) => `${i + 1}. [${h.title}](#${h.anchor})`)].join('\n'));
+  let headings = extractHeadings(body, 2);
+  if (headings.length === 0) {
+    body = body ? `## 概述\n\n${body}` : '## 概述';
+    headings = extractHeadings(body, 2);
   }
-  if (body !== '') parts.push(body);
+  const parts = [
+    `# ${cleanTitle}`,
+    renderCiteBlock(sources),
+    ['## 目录', '', ...headings.map((h, i) => `${i + 1}. [${mdLabel(h.title)}](#${h.anchor})`)].join('\n'),
+    body,
+  ];
   return `${parts.join('\n\n')}\n`;
 }
 
@@ -430,6 +435,8 @@ export function renderRepoWikiMetadata(input) {
     origin = 'derived',
     nowIso = new Date().toISOString(),
     projectName = '',
+    native = true,
+    gitBranch,
   } = input;
   const topicSpecs = (Array.isArray(specs) ? specs : []).filter((s) => s.kind !== 'artifact');
   const oldRaw = isRecord(existingRaw) ? existingRaw : null;
@@ -483,7 +490,7 @@ export function renderRepoWikiMetadata(input) {
         gmt_create: nowIso,
         gmt_modified: nowIso,
         ...(parentCatalogId ? { parent_id: parentCatalogId, layer_level: spec.depth ?? 0 } : {}),
-        ...(Number.isInteger(spec.order) ? { order: spec.order } : {}),
+        ...(!native && origin === 'derived' && Number.isInteger(spec.order) ? { order: spec.order } : {}),
         kk_dependent_files: sourcePaths,
       };
     }
@@ -494,7 +501,10 @@ export function renderRepoWikiMetadata(input) {
       delete row.parent_id;
       delete row.layer_level;
     }
-    if (origin !== 'imported' && Number.isInteger(spec.order)) row.order = spec.order;
+    if (origin === 'derived') {
+      if (native) delete row.order;
+      else if (Number.isInteger(spec.order)) row.order = spec.order;
+    }
     const explicitChange = spec.action === 'create' || spec.action === 'update';
     const changed = old === null || !rowEquals(row, old) || explicitChange;
     row.gmt_modified = old === null || changed ? nowIso : (old.gmt_modified ?? nowIso);
@@ -504,6 +514,12 @@ export function renderRepoWikiMetadata(input) {
   });
 
   const allCompleted = rows.length > 0 && rows.every((r) => r.progress_status === 'completed');
+  const branch = typeof gitBranch === 'string' ? gitBranch.trim() : '';
+  const checkpoint = allCompleted ? 'wiki_generation_completed' : '';
+  const nextProgress = allCompleted ? 'completed' : 'pending';
+  const nextPresent = allCompleted ? 'COMPLETED' : 'GENERATING';
+  const rowSetChanged = changedIds.size > 0 || oldCatalogs.size !== rows.length;
+  const defaultExtend = JSON.stringify({ language: 'zh', active: true, ...(native && branch ? { branch } : {}) });
   let repo;
   if (oldRepo !== null) {
     repo = { ...oldRepo };
@@ -511,25 +527,36 @@ export function renderRepoWikiMetadata(input) {
     if (origin !== 'imported' || typeof oldRepo.name !== 'string' || oldRepo.name === '') {
       repo.name = projectName || oldRepo.name || '';
     }
-    const nextProgress = allCompleted ? 'completed' : 'pending';
-    const nextPresent = allCompleted ? 'COMPLETED' : 'GENERATING';
-    const changed = oldRepo.progress_status !== nextProgress || oldRepo.wiki_present_status !== nextPresent || changedIds.size > 0;
     repo.progress_status = nextProgress;
     repo.wiki_present_status = nextPresent;
     repo.extend_info = typeof oldRepo.extend_info === 'string' && oldRepo.extend_info !== ''
       ? oldRepo.extend_info
-      : JSON.stringify({ language: 'zh', active: true });
+      : defaultExtend;
+    if (native && origin === 'derived') {
+      repo.recovery_checkpoint = checkpoint;
+      // The host exposes branch but does not expose HEAD or its update time.
+      repo.last_commit_id ??= '';
+      repo.last_commit_update ??= '';
+      if (branch) {
+        try {
+          const extend = JSON.parse(repo.extend_info);
+          if (isRecord(extend) && extend.branch !== branch) repo.extend_info = JSON.stringify({ ...extend, branch });
+        } catch { /* retain unknown existing extension data */ }
+      }
+    }
     repo.gmt_create = typeof oldRepo.gmt_create === 'string' ? oldRepo.gmt_create : nowIso;
+    const changed = rowSetChanged || canonicalJson(repo) !== canonicalJson(oldRepo);
     repo.gmt_modified = changed ? nowIso : (oldRepo.gmt_modified ?? nowIso);
   } else {
     repo = {
       id: repoId,
       name: projectName || '',
-      progress_status: allCompleted ? 'completed' : 'pending',
-      wiki_present_status: allCompleted ? 'COMPLETED' : 'GENERATING',
+      progress_status: nextProgress,
+      wiki_present_status: nextPresent,
+      ...(native ? { recovery_checkpoint: checkpoint, last_commit_id: '', last_commit_update: '' } : {}),
       gmt_create: nowIso,
       gmt_modified: nowIso,
-      extend_info: JSON.stringify({ language: 'zh', active: true }),
+      extend_info: defaultExtend,
     };
   }
 
@@ -602,13 +629,14 @@ export function renderRepoWikiMetadata(input) {
   }
 
   const metadata = { wiki_repo: repo, wiki_catalogs: rows, wiki_items: items, knowledge_relations: relations };
-  if (origin === 'derived') {
+  if (origin === 'derived' && !native) {
     metadata.workbench = { catalogOrigin: 'derived' };
-  } else if (isRecord(oldRaw?.workbench)) {
+  } else if (origin === 'imported' && isRecord(oldRaw?.workbench)) {
     metadata.workbench = oldRaw.workbench;
   }
   if (oldRaw !== null) {
     for (const key of Object.keys(oldRaw)) {
+      if (origin === 'derived' && native && key === 'workbench' && oldRaw.workbench?.catalogOrigin === 'derived') continue;
       if (!(key in metadata)) metadata[key] = oldRaw[key];
     }
   }

@@ -5,14 +5,14 @@
 - **默认 RepoWiki 兼容布局**（`.qoder/repowiki/zh/`）：
   - 主题页面位于 `content/`：有子主题的父主题放在 `content/<父主题>/<父主题>.md`，子主题放入该目录（继续嵌套时递归建目录）；叶子主题直接放在父目录下 `content/<主题>.md`。主题名支持中文与全角符号，按安全文件名规则过滤。
   - `meta/repowiki-metadata.json` 使用 RepoWiki 的 `wiki_repo` / `wiki_catalogs` / `wiki_items` / `knowledge_relations` 结构。导入后保留主题 ID、描述、顺序和原始 prompt 字段，并在应用时更新相应页面的时间戳。导入的 prompt 不会执行。
-  - 页面格式：一级标题 + `<cite>` 引用块（`file://` 源码链接）+ `## 目录` + 正文章节；叙述页在每个主要小节附 `**章节来源**`，引用格式为 `[path:起始-结束](file://path#L起始-L结束)`（源码摘录提供行号）。
+  - 页面格式：一级标题 + `<cite>` 引用块（`file://` 源码链接）+ `## 目录` 下的编号链接 + 正文章节；叙述页在每个主要小节附 `**章节来源**`，引用格式为 `[path:起始-结束](file://path#L起始-L结束)`（源码摘录提供行号）。
 - **两种目录来源**：
-  - **导入基线**：输出目录中已有外部 RepoWiki 生成的 `meta/repowiki-metadata.json` 与主题页时，首次生成会直接接管（`manifest.json` 记录 `generatedBy: "imported"`，不重写已有页面/元数据；仅暂存 manifest 基线，确认应用后建立增量跟踪）。
-  - **派生目录**：没有可导入 catalog 时，由扫描结果派生主题树（项目概览、技术栈、结构/模块、快速开始、文件索引、测试与调试，以及模型启用时的架构/模块/流程/术语表）；元数据写入 `workbench.catalogOrigin: "derived"`，每次按代码重新派生。
+  - **导入基线**：默认目录已有 Qoder 导出的元数据与主题页时，首次仅暂存导入清单，确认应用后将已有文件登记为 `generatedBy: "imported"`。不改写原始文件，也不补写缺失页。
+  - **派生目录**：没有可导入 catalog 时，由扫描结果派生主题树（项目概览、技术栈、结构/模块、快速开始、文件索引、测试与调试，以及模型启用时的架构/模块/流程/术语表）。派生来源由插件清单识别，不往 Qoder 元数据写入 Workbench 扩展字段。
 - **随代码持续增量更新**：每页记录依赖源码（含目录依赖，如 `dir/` 展开为目录下文件 + 目录摘要）与 `sourceSetDigest`。源码内容变化、目录内文件增删、新增/删除文件（结构变化）时，`status` 标记受影响主题过期（结构变化会让顶层主题与目录依赖主题过期）；`generate` 仅重生成受影响主题，未变化页面/元数据保持不变（元数据语义未变时逐字节复用）。导入主题的正文更新需要配置模型；未配置模型时保留旧页并标记 `model-disabled`。
 - **静态事实层**（确定性、离线可复现、零模型成本）：RepoWiki 派生模式下渲染为主题页；旧版布局模式下为 `index.md`、`overview.md`、`tech-stack.md`、`structure.md`、`onboarding.md`、`files.md`。
 - **模型叙述层**（仅配置模型后生成）：架构/模块/流程/术语叙述页，或导入主题更新；受 `maxModelPagesPerRun` 预算约束，超出标记 `deferred`；不重试失败调用。
-- **预览优先、受控写盘**：生成只写入宿主托管的暂存区；卡片逐页预览当前版本/预览稿，确认「应用写入」后才原子写入仓库并更新 `manifest.json` / `meta/repowiki-metadata.json`。
+- **预览优先、受控写盘**：生成只写入宿主托管的暂存区；确认「应用写入」后才逐文件原子更新主题页和 Qoder 元数据。默认布局的受管清单存入宿主项目状态，不写进仓库。
 - **安全与隐私**：忽略目录/敏感文件（`.env*`、密钥/证书、凭据文件等）永不读取；输出目录（`.qoder/repowiki`、`docs/repo-wiki` 与配置的 `outputDir`）不进入扫描与依赖；模型调用统一经宿主 `ctx.complete`（不接触 Provider 凭据），出站内容经 `ctx.pii` fail-closed 脱敏；结果不明的调用不自动重试；不执行 git 提交。
 
 ## 安装与启用
@@ -41,10 +41,10 @@
 ## 卡片「仓库 Wiki」
 
 - **顶部工具栏（纯 SVG 图标 + `title`/`aria-label`）**：刷新状态与预览、生成/增量更新、全量重建（确认）、取消当前作业。
-- **状态与过期提示**：未生成 / 最新 / N 页过期 / 判断不可用 / 待建立基线（检测到已有 RepoWiki 产出但尚无 manifest 基线）/ 状态查询失败；模型未配置时显示「仅静态事实层」。
+- **状态与过期提示**：未生成 / 最新 / N 页过期 / 判断不可用 / 待建立基线（检测到已有 RepoWiki 产出但尚无受管清单）/ 状态查询失败；模型未配置时显示「仅静态事实层」。
 - 开启 `autoUpdate` 后，卡片可见时每 30 秒检查一次。有活动作业或待应用预览时会等待，避免覆盖已有预览。同一状态不会重复触发。自动生成只写暂存区，修改仓库前仍需确认「应用写入」。
 - **预览横幅**：`预览待应用：新增 · 更新 · 未变 · 跳过 · 失败 · 延后 · 将删除` 与图标按钮：
-  - 应用写入（先确认将写入页数与覆盖/删除提示；仅 manifest 变更的基线接管预览也可应用）；
+  - 应用写入（确认写入页数、元数据及覆盖/删除提示；仅建立或迁移受管清单的预览也可应用）；
   - 覆盖手改页重新生成（存在 `skip-user-modified` 时可用，确认后以 `overwriteUserModified: true` 重新生成预览）；
   - 放弃预览（删除暂存草稿，不影响当前 Wiki）。
 - **应用冲突处理**：应用返回冲突页（预览后被手改/非受管同名文件）、删除冲突或写入失败时，卡片显示明细与图标按钮：
@@ -62,25 +62,26 @@
 
 ```text
 .qoder/repowiki/zh/
-├─ meta/repowiki-metadata.json   # 主题目录/条目/父子关系/依赖；plugin 维护，含 workbench.catalogOrigin
-├─ content/
-│  ├─ 项目概览与核心概念.md          # 叶子主题
-│  ├─ 项目结构与模块/
-│  │  ├─ 项目结构与模块.md          # 有子主题的父主题页
-│  │  ├─ 模块 src（src-utils）.md  # 子主题
-│  │  └─ ...
-│  ├─ 架构总览/架构总览.md
-│  ├─ 架构总览/流程 entry-src-index.md
-│  └─ ...
-├─ manifest.json                 # schemaVersion 1：页面/依赖指纹/哈希/模型/布局层级（元数据 artifact 也登记）
-└─ （旧版自定义 outputDir 如 docs/repo-wiki/ 使用 index/overview/... + modules/flows 布局）
+├─ meta/repowiki-metadata.json   # Qoder 主题目录、条目、父子关系、依赖
+└─ content/
+   ├─ 项目概览与核心概念.md         # 叶子主题
+   ├─ 项目结构与模块/
+   │  ├─ 项目结构与模块.md         # 有子主题的父主题页
+   │  ├─ 模块 src（src-utils）.md # 子主题
+   │  └─ ...
+   ├─ 架构总览/架构总览.md
+   ├─ 架构总览/流程 entry-src-index.md
+   └─ ...
 ```
 
+- **受管清单**：默认布局使用宿主项目状态 `repowiki-manifest`。自定义 `outputDir` 仍使用仓库内的 `manifest.json`；以 `repowiki/zh` 结尾的自定义路径使用主题树，其它路径（如 `docs/repo-wiki/`）保留 `index.md`、`overview.md`、`modules/`、`flows/` 等平面布局。
+- **旧默认布局迁移**：仍可读取旧插件的 `manifest.json`。只有确认应用且宿主清单已保存、页面应用无未解决项时，才尝试删除归属明确且哈希未变的旧文件。被修改的清单保留；删除失败不会丢失已保存的宿主状态，下一次生成并应用可重试清理。
+
 - **页面条目**：`kind` 为 `fact` / `narrative`；元数据文件登记为 `kind: "artifact"`；`generatedBy` 为 `static` / `model` / `imported`；RepoWiki 页面还记录 `parentId`、`depth`、`order`。
-- **归属保护**：只覆盖/删除 `manifest.json` 登记且哈希匹配的受管文件；用户手改页/非受管同名文件默认跳过并标记（仅显式确认覆盖才替换）；交互式导入基线的已有 RepoWiki 页面首次被记录为 `imported`（不重写内容），此后若被用户手改同样受哈希保护；删除过期受管页要求哈希匹配。
-- **`manifest.json` 限制**：≤512 KiB；`sources` 每页最多 80 条关键依赖，完整依赖集合以 `sourceSetDigest` 概括；目录依赖登记为 `{ path: "dir", sha256: 目录内文件清单摘要, bytes: 0 }`，因此目录内新增/删除文件也会触发增量更新；不记录本机绝对路径/主机别名/用户信息。
+- **归属保护**：只自动覆盖或删除受管清单登记且哈希匹配的文件；用户手改页/非受管同名文件默认跳过并标记，仅显式确认才覆盖。首次接管的原生页面不重写，后续同样受哈希保护。
+- **清单大小限制**：≤512 KiB；`sources` 每页最多 80 条关键依赖，完整依赖集合以 `sourceSetDigest` 概括；目录依赖登记为 `{ path: "dir", sha256: 目录内文件清单摘要, bytes: 0 }`，因此目录内新增/删除文件也会触发增量更新；不记录本机绝对路径/主机别名/用户信息。
 - `pendingPages` 保留缺少模型、超出模型调用预算或生成失败的待更新主题。应用预览时使用生成阶段采集的源码基线，预览之后发生的代码改动仍会在后续检查中被发现。
-- **宿主托管存储**（`<WB_ROOT>/plugin-jobs/repo-wiki/...`）：作业记录、暂存产物（页面 Markdown + 元数据 + `manifest.json` 草稿 + 内部 `_preview.json`）与项目状态 KV `scan-snapshot`（受控树快照 + 输出文件指纹，用于 status 快速判断与结构变化检测）。内部 `_preview.json` 以下划线开头，卡片不展示。
+- **宿主托管存储**（`<WB_ROOT>/plugin-jobs/repo-wiki/...`）：作业记录、暂存产物（页面 Markdown + 元数据 + `manifest.json` 草稿 + 内部 `_preview.json`）、默认布局的 `repowiki-manifest` 项目状态，以及 `scan-snapshot` 项目状态（受控树快照 + 输出文件指纹）。内部 `_preview.json` 以下划线开头，卡片不展示。
 
 ## 作业与查询接口
 
