@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   prepareSceneTurn, phaseOf, calibrateEstimatedTokens, maxRoundsOf, roundThresholdsOf,
-  AUTO_HANDOFF_PREFIX, HANDOFF_RESUME_PROMPT, TARGET_WINDOW, TARGET_MAX_CALLS,
+  AUTO_HANDOFF_PREFIX, AUTO_CONTINUE_PREFIX, HANDOFF_RESUME_PROMPT, TARGET_WINDOW, TARGET_MAX_CALLS,
   MIN_ROUND_LIMIT, MAX_ROUND_LIMIT,
 } from '../extension.mjs';
 
@@ -73,7 +73,11 @@ test('圆桌预算：220K 上下文与 <90 轮（86 轮硬停），第 1 轮渐�
   assert.match(turn1.systemPrompt, /HANDOFF\.md/);
   assert.match(turn1.systemPrompt, /建议发送：/);
   assert.match(turn1.systemPrompt, /不得代为发送或伪造互动/);
-  assert.match(turn1.hint(), /第 1 场/);
+  const initialHint = turn1.hint();
+  assert.match(initialHint, /第 1 场/);
+  assert.match(initialHint, /本场上限 86 次/);
+  assert.doesNotMatch(initialHint, /已预记/, 'hint 不得包含每请求递增的 calls 计数');
+  let wrappedHint;
   let state1;
   for (let i = 1; i <= 25; i++) {
     const r = turn1.beforeRequest(next);
@@ -82,7 +86,15 @@ test('圆桌预算：220K 上下文与 <90 轮（86 轮硬停），第 1 轮渐�
     assert.equal(r.state.roundNumber, 1);
     assert.equal(r.state.window, TARGET_WINDOW);
     assert.equal(r.stop, undefined);
-    if (i === 20) assert.match(turn1.hint(), /请立刻阶段收口.*第 2 轮/);
+    if (i < 20) {
+      assert.equal(turn1.hint(), initialHint, `第 ${i} 次调用未到阶段收口阈值，hint 应保持不变`);
+    } else if (i === 20) {
+      wrappedHint = turn1.hint();
+      assert.notEqual(wrappedHint, initialHint);
+      assert.match(wrappedHint, /请立刻阶段收口.*第 2 轮/);
+    } else {
+      assert.equal(turn1.hint(), wrappedHint, `第 ${i} 次调用仍处于收口引导区间，hint 应保持不变`);
+    }
     if (i !== 2) state1 = turn1.afterAssistant({ inputTokens: 1100, outputTokens: 40 }).state;
     else state1 = r.state;
   }
@@ -142,13 +154,16 @@ test('圆桌轮次上限可配 20~90：阈值按比例缩放、非法值回落�
   const plan = start('整体重构', undefined, { maxRounds: 20 });
   assert.match(plan.systemPrompt, /17~19 轮自动交接规范/);
   assert.match(plan.systemPrompt, /20 轮硬上限/);
-  assert.match(plan.hint(), /已预记 0\/20 次/);
+  const initial20Hint = plan.hint();
+  assert.match(initial20Hint, /本场上限 20 次/);
+  assert.doesNotMatch(initial20Hint, /已预记/);
   let wrapped = false;
   for (let i = 1; i <= 20; i++) {
     const r = plan.beforeRequest(next);
     assert.equal(r.stop, undefined);
     assert.equal(r.state.calls, i);
     assert.equal(r.state.maxRounds, 20);
+    if (i < 5) assert.equal(plan.hint(), initial20Hint, `第 ${i} 次调用未到 20 轮缩放的收口阈值，hint 应保持不变`);
     if (!wrapped && i >= 5) {
       assert.match(plan.hint(), /请立刻阶段收口.*第 2 轮/);
       wrapped = true;
@@ -194,6 +209,40 @@ test('圆桌轮次上限可配 20~90：阈值按比例缩放、非法值回落�
   assert.equal(manifest.config.schema.maxRounds.min, 20);
   assert.equal(manifest.config.schema.maxRounds.max, 90);
   assert.equal(manifest.config.schema.maxRounds.integer, true);
+});
+
+test('未达目标轮次自动继续：允许收口阶段留在当前会话，且不增加真实主持人交互轮数', () => {
+  const cfg = { ...config, maxRounds: 25 };
+  const first = prepareSceneTurn({ text: '整体重构', config: cfg });
+  const s1 = first.beforeRequest(next).state;
+  const second = prepareSceneTurn({ text: '确认方案，继续实现', config: cfg, previous: s1 });
+  const s2 = second.beforeRequest(next).state;
+  assert.equal(s2.userTurns, 2);
+  assert.equal(s2.calls, 2);
+  const earlyCalls = 21;
+  const earlyPhase = phaseOf({ ...s2, calls: earlyCalls, maxRounds: 25 });
+  assert.equal(earlyPhase, '收口');
+  const earlyState = { ...s2, calls: earlyCalls, maxRounds: 25, phase: earlyPhase };
+  const continued = prepareSceneTurn({
+    text: `${AUTO_CONTINUE_PREFIX}当前轮次 21/25，尚未达到本场目标轮次；请留在当前会话继续推进未完成任务。`,
+    config: cfg,
+    previous: earlyState,
+  });
+  assert.equal(continued.deny, undefined);
+  const nextState = continued.beforeRequest(next).state;
+  assert.equal(nextState.userTurns, 2, '自动继续不是新的真实主持人交互');
+  assert.equal(nextState.calls, 22);
+  assert.equal(nextState.roundNumber, s2.roundNumber);
+  assert.equal(nextState.handoffCount, s2.handoffCount);
+  assert.equal(nextState.maxRounds, 25);
+  assert.equal(nextState.phase, phaseOf(nextState));
+  // 备用模型场次不接受自动继续前缀
+  const shortPlan = start('按钮变蓝');
+  const shortState = shortPlan.beforeRequest(next).state;
+  assert.match(
+    prepareSceneTurn({ text: `${AUTO_CONTINUE_PREFIX}继续`, config, previous: shortState }).deny,
+    /仅目标模型/,
+  );
 });
 
 test('圆桌多场自动接棒：强制校验 userTurns >= 2、递增场次 roundNumber 与连续上限，手工交接重置计数', () => {

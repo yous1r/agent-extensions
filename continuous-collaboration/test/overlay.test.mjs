@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   scopeOf, belongs, groupRequests, loadRequests, handoffText, previewLatest, rollbackOne,
-  detectHandoffReady, shouldAutoHandoff, autoHandoffText, quickHandoffText, pendingDecisionState,
+  detectHandoffReady, shouldAutoHandoff, autoHandoffText, autoContinueText, quickHandoffText, pendingDecisionState,
   handoffCountOf, maxHandoffsOf, handoffLimitReached, maxRoundsOf,
-  chainStopKey, AUTO_HANDOFF_PREFIX, HANDOFF_RESUME_PROMPT,
+  chainStopKey, AUTO_HANDOFF_PREFIX, AUTO_CONTINUE_PREFIX, HANDOFF_RESUME_PROMPT,
 } from '../overlay.js';
 import { prepareSceneTurn } from '../extension.mjs';
 
@@ -87,7 +87,7 @@ test('接续仅关联源会话，独立计数且不能用配置变化将历史�
   assert.match(prepareSceneTurn({ text: '新会话', config: { ...config, authorizedShortModel: 'c/m' }, source }).deny, /授权/);
 });
 
-test('自动交接判断：仅在刚结束轮次、用户 >= 2 轮、落盘 HANDOFF.md 或触及保护线且未超限时触发', () => {
+test('自动交接判断：必须先达到目标轮次或保护线；提前落盘 HANDOFF.md 只继续当前会话', () => {
   const readyRows = [
     { role: 'user', text: '任务一' },
     { role: 'assistant', text: `已完成首阶段并落盘 HANDOFF.md。\n${HANDOFF_RESUME_PROMPT}` },
@@ -95,22 +95,30 @@ test('自动交接判断：仅在刚结束轮次、用户 >= 2 轮、落盘 HAND
   assert.equal(detectHandoffReady(readyRows), true);
   assert.equal(detectHandoffReady([{ role: 'assistant', text: '只是顺便提到了 HANDOFF.md 的路径' }]), false);
 
-  const baseState = { route: 'target', phase: '收口', calls: 78, userTurns: 2, autoHandoff: true, autoHandoffCount: 0, maxAutoHandoffs: 3 };
+  const baseState = { route: 'target', phase: '收口', calls: 78, maxRounds: 86, userTurns: 2, autoHandoff: true, autoHandoffCount: 0, maxAutoHandoffs: 3 };
+  const reachedState = { ...baseState, calls: 86 };
   // 历史回看（未经历 busy）不误触
-  assert.equal(shouldAutoHandoff({ state: baseState, rows: readyRows, seenBusy: false, alreadySubmitted: false }).trigger, false);
+  assert.equal(shouldAutoHandoff({ state: reachedState, rows: readyRows, seenBusy: false, alreadySubmitted: false }).trigger, false);
   // 已提交过不重复触发
-  assert.equal(shouldAutoHandoff({ state: baseState, rows: readyRows, seenBusy: true, alreadySubmitted: true }).trigger, false);
+  assert.equal(shouldAutoHandoff({ state: reachedState, rows: readyRows, seenBusy: true, alreadySubmitted: true }).trigger, false);
+  // 提前落盘 HANDOFF.md 但未达目标轮次：不换场，返回继续当前会话信号
+  const early = shouldAutoHandoff({ state: baseState, rows: readyRows, seenBusy: true, alreadySubmitted: false });
+  assert.equal(early.trigger, false);
+  assert.equal(early.continueCurrent, true);
+  assert.equal(early.calls, 78);
+  assert.equal(early.targetRounds, 86);
+  assert.match(early.reason, /尚未达到本场目标轮次/);
   // 用户不足 2 轮拦截
   const turn1Blocked = shouldAutoHandoff({ state: { ...baseState, userTurns: 1 }, rows: readyRows, seenBusy: true, alreadySubmitted: false });
   assert.equal(turn1Blocked.trigger, false);
   assert.match(turn1Blocked.reason, /不足 2 轮/);
-  // 达到连续自动交接上限拦截
-  const limitBlocked = shouldAutoHandoff({ state: { ...baseState, autoHandoffCount: 3 }, rows: readyRows, seenBusy: true, alreadySubmitted: false });
+  // 达到连续自动交接上限拦截（需先达到目标轮次）
+  const limitBlocked = shouldAutoHandoff({ state: { ...reachedState, autoHandoffCount: 3 }, rows: readyRows, seenBusy: true, alreadySubmitted: false });
   assert.equal(limitBlocked.trigger, false);
   assert.match(limitBlocked.reason, /上限/);
-  // 满足 HANDOFF.md 落盘条件触发 handoff-doc
+  // 达到目标轮次后落盘 HANDOFF.md 触发 handoff-doc
   assert.deepEqual(
-    shouldAutoHandoff({ state: baseState, rows: readyRows, seenBusy: true, alreadySubmitted: false }),
+    shouldAutoHandoff({ state: reachedState, rows: readyRows, seenBusy: true, alreadySubmitted: false }),
     { trigger: true, mode: 'handoff-doc' },
   );
   // 未写 HANDOFF.md 但触及 95% 仅本地保护线触发 protection-line 兜底
@@ -172,6 +180,43 @@ test('可配置轮次上限：悬浮卡读取状态 maxRounds（20..90，默认8
   assert.match(fallbackDefault, /86 轮\/220K 保护线/);
 });
 
+test('未达目标轮次自动继续：返回续推信号、文案带当前/目标轮次且与宿主 continueCurrent 对接', () => {
+  const readyRows = [
+    { role: 'user', text: '任务一' },
+    { role: 'assistant', text: `已完成并落盘 HANDOFF.md。\n${HANDOFF_RESUME_PROMPT}` },
+  ];
+  const state25 = { route: 'target', phase: '预警', calls: 17, maxRounds: 25, userTurns: 3, autoHandoff: true,
+    autoHandoffCount: 0, maxAutoHandoffs: 5 };
+  const decision = shouldAutoHandoff({ state: state25, rows: readyRows, seenBusy: true, alreadySubmitted: false });
+  assert.equal(decision.trigger, false);
+  assert.equal(decision.continueCurrent, true);
+  assert.equal(decision.calls, 17);
+  assert.equal(decision.targetRounds, 25);
+  assert.match(decision.reason, /17\/25/);
+  // 到达目标轮次后才允许换场
+  assert.deepEqual(
+    shouldAutoHandoff({ state: { ...state25, calls: 25, phase: '仅本地' }, rows: readyRows, seenBusy: true, alreadySubmitted: false }),
+    { trigger: true, mode: 'handoff-doc' },
+  );
+  const text = autoContinueText(state25);
+  assert.ok(text.startsWith(AUTO_CONTINUE_PREFIX));
+  assert.match(text, /17\/25/);
+  assert.match(text, /不要提前交接/);
+  // 【自动继续】消息并入前一个需求，不额外生成需求分组
+  const withContinue = groupRequests([
+    { role: 'user', text: '继续实现完整功能', messageId: 'u1' },
+    { role: 'assistant', text: '阶段回复' },
+    { role: 'user', text, messageId: 'u2' },
+    { role: 'assistant', text: '继续推进' },
+  ]);
+  assert.equal(withContinue.length, 1);
+  assert.equal(withContinue[0].requests.length, 2);
+  const source = readFileSync(new URL('../overlay.js', import.meta.url), 'utf8');
+  assert.match(source, /decision\.continueCurrent/);
+  assert.match(source, /props\.continueCurrent\(scope, autoContinueText\(state\)\)/);
+  assert.match(source, /auto-continue/);
+});
+
 test('一键终止自动交接链：同宿主/项目/场景共享终止标记，阻断自动交接且不跨项目误伤', () => {
   assert.equal(chainStopKey(scope), chainStopKey({ ...scope, sessionId: 'session-b' }));
   assert.notEqual(chainStopKey(scope), chainStopKey({ ...scope, projectPath: '/Other' }));
@@ -181,7 +226,7 @@ test('一键终止自动交接链：同宿主/项目/场景共享终止标记，
     { role: 'user', text: '任务一' },
     { role: 'assistant', text: `已完成并落盘 HANDOFF.md。\n${HANDOFF_RESUME_PROMPT}` },
   ];
-  const state = { route: 'target', phase: '收口', calls: 78, userTurns: 2, autoHandoff: true, autoHandoffCount: 0, maxAutoHandoffs: 3 };
+  const state = { route: 'target', phase: '收口', calls: 86, maxRounds: 86, userTurns: 2, autoHandoff: true, autoHandoffCount: 0, maxAutoHandoffs: 3 };
   const blocked = shouldAutoHandoff({ state, rows: readyRows, seenBusy: true, alreadySubmitted: false, chainStopped: true });
   assert.equal(blocked.trigger, false);
   assert.match(blocked.reason, /已终止/);

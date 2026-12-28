@@ -16,6 +16,7 @@ const DEFAULT_MAX_AUTO_HANDOFFS = 5;
 const DEFAULT_MAX_HANDOFFS = 10;
 const MAX_HANDOFFS_LIMIT = 100;
 export const AUTO_HANDOFF_PREFIX = '【自动交接】';
+export const AUTO_CONTINUE_PREFIX = '【自动继续】';
 export const HANDOFF_RESUME_PROMPT = '请阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续未完成任务。';
 
 const validNumber = value => Number.isSafeInteger(value) && value >= 0;
@@ -58,7 +59,7 @@ function roundtableHandoffGuide(maxRounds) {
     `## 圆桌会议议事节奏与 ${collect}~${final} 轮自动交接规范（必须严格执行）`,
     `1. 圆桌议事闭环：用户担任主持人，每场圆桌严格控制在 220K 上下文与本场轮次上限 ${limit} 轮调用以内，且至少完成 2 次真实主持人交互。`,
     `   - 第 1 轮（提案与首阶段）：收到议题或接棒纪要后，先完成必要的代码调研、问题定位、方案提案或首阶段改动（建议控制在第 1 轮约 ${firstMin}~${firstMax} 次调用内），随后主动停止继续调用工具，向主持人输出清晰的阶段结论与下一步建议，并在末尾附一行「建议发送：…」的具体确认/补充短句，供主持人本人确认后发送（不得代为发送或伪造互动）；请主持人拍板或补充后进入第 2 轮。`,
-    '   - 第 2 轮起（实施与验证）：按主持人确认的方案推进实施与回归测试；若任务已完整验收闭环，直接交付结论结束（不写交接单）；若未完成且触及交接阈值，按下方规范落盘纪要交由下一场继续。不得伪造互动、空转拖长或调用 /compact。',
+    '   - 第 2 轮起（实施与验证）：按主持人确认的方案推进实施与回归测试；若任务已完整验收闭环，直接交付结论结束（不写交接单）；若未完成且触及交接阈值，按下方规范落盘纪要交由下一场继续。不得伪造互动、空转拖长或调用 /compact；未达到本场轮次上限前不得正式交接，若提前落盘 HANDOFF.md 需留在当前会话继续推进直至上限。',
     '2. 触发交接条件（满足任意一条即刻进入交接流程）：',
     `   - 当前场次累计助手/工具调用已达到 ${collect}~${final} 轮（绝不超过 ${limit} 轮硬上限）；`,
     '   - 当前场次输入上下文接近 176K~200K tokens（220K 窗口的 80%~90%，或读入大量长日志/大文件）；',
@@ -152,6 +153,10 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
   const previousPhase = previous ? phaseOf({ ...previous, maxRounds }) : undefined;
   const trimmedText = text.trimStart();
   const isAutoHandoff = !!source && trimmedText.startsWith(AUTO_HANDOFF_PREFIX);
+  const isAutoContinue = !!previous && trimmedText.startsWith(AUTO_CONTINUE_PREFIX);
+  if (isAutoContinue && previous?.route !== 'target') {
+    return { deny: '仅目标模型场次支持自动继续当前会话。' };
+  }
   const sourceHandoffCount = source
     ? (validNumber(source.state.handoffCount)
         ? source.state.handoffCount
@@ -211,11 +216,11 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
   const prevUserTurns = previous ? (previous.userTurns ?? (previous.calls > 0 ? 1 : 0)) : 0;
   // 若本场仍不足 2 轮主持人交互，即使进入收口也放行第 2 轮输入，避免锁死为单轮会话。
   if (previous?.route === 'target' && prevUserTurns >= 2 && !decision && ['收口', '最终交接'].includes(previousPhase) &&
-      !/^(?:【收尾】|继续验证|收尾|总结|交接|整理交接|完成验证)/u.test(trimmedText)) {
+      !/^(?:【收尾】|【自动继续】|继续验证|收尾|总结|交接|整理交接|完成验证)/u.test(trimmedText)) {
     return { deny: '本场圆桌已进入收口，只接受验证或交接纪要。新议题请确认后开启下一场。' };
   }
 
-  const userTurns = prevUserTurns + 1;
+  const userTurns = prevUserTurns + (isAutoContinue ? 0 : 1);
   let state = previous
     ? { ...previous, userTurns, roundNumber, handoffCount, autoHandoff: autoHandoffEnabled, maxAutoHandoffs, maxHandoffs, maxRounds, phase: previousPhase }
     : {
@@ -268,7 +273,9 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
       } else if (state.userTurns < 2) {
         instruction = '本场第 1 轮（每场须 ≥2 次主持人交互）：完成必要调研/方案或首阶段后请主动停止调工具，输出阶段汇报请主持人确认后进入第 2 轮。';
       }
-      return `【圆桌第 ${state.roundNumber} 场 · 目标模型】${state.model}；主持人第 ${state.userTurns} 轮，已预记 ${state.calls}/${limit} 次，${state.phase}。${instruction}`;
+      // 同阶段内提示必须稳定：不要拼入 calls 等每请求递增的计数，否则宿主每请求
+      // 注入最后一条 user 消息会打断上游 Prefix Cache，命中率会随工具循环持续下滑。
+      return `【圆桌第 ${state.roundNumber} 场 · 目标模型】${state.model}；主持人第 ${state.userTurns} 轮，本场上限 ${limit} 次，${state.phase}。${instruction}`;
     },
     beforeRequest({ estimatedTokens, contextWindow }) {
       if (!validNumber(estimatedTokens) || !validNumber(contextWindow) || !contextWindow) throw new Error('无法核验预算');

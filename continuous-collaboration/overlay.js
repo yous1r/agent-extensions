@@ -1,6 +1,7 @@
 /** 单文件 Blob 模块。只使用宿主已核验的当前作用域；不把聊天内容或差异存进浏览器。 */
 const ID = 'continuous-collaboration';
 export const AUTO_HANDOFF_PREFIX = '【自动交接】';
+export const AUTO_CONTINUE_PREFIX = '【自动继续】';
 export const HANDOFF_RESUME_PROMPT = '请阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续未完成任务。';
 
 const samePath = path => typeof path !== 'string' ? null : /^[a-z]:[\\/]/i.test(path)
@@ -81,7 +82,7 @@ export function groupRequests(entries, overrides = {}) {
     if (row.role === 'user') {
       const text = visible(row).trim();
       const id = row.messageId || `line-${row.index}`;
-      const auto = !!row.answerMessageId || /^(?:追加|补充|再补充|继续上次|接上条|追改|更正|同一需求)(?:[：:，,\s]|$)/u.test(text);
+      const auto = !!row.answerMessageId || text.startsWith(AUTO_CONTINUE_PREFIX) || /^(?:追加|补充|再补充|继续上次|接上条|追改|更正|同一需求)(?:[：:，,\s]|$)/u.test(text);
       const merge = Object.hasOwn(overrides, id) ? overrides[id] === true : auto;
       if (!current || !merge) {
         current = { id, title: text.slice(0, 76), requests: [], checkpoints: [], completed: 0, failed: 0, checks: [] };
@@ -144,9 +145,24 @@ export function shouldAutoHandoff({ state, rows, seenBusy, alreadySubmitted, cha
     return { trigger: false, reason: `已达到单链最大交接次数（${maxHandoffsOf(state)} 次），停止自动交接` };
   }
   const readyDoc = detectHandoffReady(rows);
-  const hitLimit = state.phase === '仅本地' || (Number.isSafeInteger(state.calls) && state.calls >= maxRoundsOf(state));
-  if (!readyDoc && !hitLimit) return { trigger: false };
-  const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (state.calls > 0 ? 1 : 0);
+  const calls = Number.isSafeInteger(state.calls) ? state.calls : 0;
+  const targetRounds = maxRoundsOf(state);
+  const hitLimit = state.phase === '仅本地' || calls >= targetRounds;
+  const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (calls > 0 ? 1 : 0);
+  if (!hitLimit) {
+    if (!readyDoc) return { trigger: false };
+    if (userTurns < 2) {
+      return { trigger: false, reason: '用户交互不足 2 轮，请先在当前会话回复第 2 轮后再交接' };
+    }
+    // 提前落盘 HANDOFF.md 不直接换场：先校验目标轮次，未达到则在当前会话继续一轮。
+    return {
+      trigger: false,
+      continueCurrent: true,
+      calls,
+      targetRounds,
+      reason: `尚未达到本场目标轮次（${calls}/${targetRounds}），暂不交接，继续当前会话一轮`,
+    };
+  }
   if (userTurns < 2) {
     return { trigger: false, reason: '用户交互不足 2 轮，请先在当前会话回复第 2 轮后再交接' };
   }
@@ -184,7 +200,7 @@ export function quickHandoffText(scope, groups, rows, todos, handoffReady = fals
   const todoBlock = formatTodoLines(todos);
   const activeGroup = Array.isArray(groups) && groups.length ? groups[groups.length - 1] : undefined;
   const goalText = activeGroup
-    ? scrubSnippet(activeGroup.title.replace(/^【(?:本次目标|本次备用|自动交接)】/u, ''), 200)
+    ? scrubSnippet(activeGroup.title.replace(/^【(?:本次目标|本次备用|自动交接|自动继续)】/u, ''), 200)
     : '请结合当前工作区与历史继续未完成任务';
   let latestAssistant = '';
   if (Array.isArray(rows)) {
@@ -210,6 +226,13 @@ export function quickHandoffText(scope, groups, rows, todos, handoffReady = fals
   return parts.join('\n\n');
 }
 
+/** 构造未达目标轮次时的当前会话自动续推消息（不算一次真实主持人交互）。 */
+export function autoContinueText(state) {
+  const calls = Number.isSafeInteger(state?.calls) ? state.calls : 0;
+  const target = maxRoundsOf(state);
+  return `${AUTO_CONTINUE_PREFIX}当前轮次 ${calls}/${target}，尚未达到本场目标轮次；请留在当前会话继续推进未完成任务，不要提前交接或重复写入 HANDOFF.md，直到达到目标轮次上限后再按纪要交接。`;
+}
+
 /** 构造自动交接首条消息：优先按 HANDOFF.md 接棒，95% 突发撞线时附纯本地结构化进度兜底。 */
 export function autoHandoffText(scope, groups, rows, todos, mode, maxRounds = DEFAULT_ROUND_LIMIT) {
   const roundLimit = Number.isSafeInteger(maxRounds) && maxRounds >= MIN_ROUND_LIMIT && maxRounds <= MAX_ROUND_LIMIT
@@ -225,7 +248,7 @@ export function autoHandoffText(scope, groups, rows, todos, mode, maxRounds = DE
   }
   const activeGroup = Array.isArray(groups) && groups.length ? groups[groups.length - 1] : undefined;
   const goalText = activeGroup
-    ? scrubSnippet(activeGroup.title.replace(/^【(?:本次目标|本次备用|自动交接)】/u, ''), 200)
+    ? scrubSnippet(activeGroup.title.replace(/^【(?:本次目标|本次备用|自动交接|自动继续)】/u, ''), 200)
     : '请结合当前工作区与历史继续未完成任务';
   let latestAssistant = '';
   if (Array.isArray(rows)) {
@@ -503,7 +526,7 @@ export default function Collaboration(props) {
       }));
     }
     async function tryAutoHandoff(state, rows) {
-      if (!props.continueFrom || locked) return false;
+      if (locked) return false;
       const decision = shouldAutoHandoff({
         state,
         rows,
@@ -511,10 +534,44 @@ export default function Collaboration(props) {
         alreadySubmitted: stored(autoKey, 'ready') !== 'ready',
         chainStopped: chainStopped(),
       });
+      if (decision.continueCurrent) {
+        if (typeof props.continueCurrent !== 'function') {
+          if (current()) notice.textContent = decision.reason || '尚未达到目标轮次，请继续当前会话一轮后再交接。';
+          return false;
+        }
+        const continueKey = `${key}:auto-continue`;
+        const token = `${decision.calls}:${decision.targetRounds}`;
+        if (stored(continueKey, '') === token) return false;
+        locked = true;
+        seenBusyKeys.delete(sKey);
+        sessionStorage.setItem(continueKey, JSON.stringify(token));
+        try {
+          if (current()) notice.textContent = decision.reason || '尚未达到目标轮次，正在继续当前会话一轮…';
+          const status = await props.continueCurrent(scope, autoContinueText(state));
+          if (status === 'rejected') {
+            sessionStorage.removeItem(continueKey);
+            if (current()) notice.textContent = '自动继续当前会话未受理（可能存在待确认项或配置变化），请手动继续一轮。';
+            return false;
+          }
+          if (status === 'unknown') {
+            if (current()) notice.textContent = '自动继续结果未知，请先核对当前会话，未自动重试。';
+            return false;
+          }
+          if (current()) notice.textContent = '未达到目标轮次，已自动继续当前会话一轮；达到目标轮次后再交接。';
+          return true;
+        } catch {
+          sessionStorage.removeItem(continueKey);
+          if (current()) notice.textContent = '自动继续当前会话失败，请核对后手动继续一轮。';
+          return false;
+        } finally {
+          locked = false;
+        }
+      }
       if (!decision.trigger) {
         if (decision.reason && current()) notice.textContent = decision.reason;
         return false;
       }
+      if (!props.continueFrom) return false;
       locked = true;
       seenBusyKeys.delete(sKey);
       sessionStorage.setItem(autoKey, JSON.stringify('submitted'));
