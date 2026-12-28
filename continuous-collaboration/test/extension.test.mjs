@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   prepareSceneTurn, phaseOf, calibrateEstimatedTokens, maxRoundsOf, roundThresholdsOf,
+  targetAssistantRoundsOf, targetUserTurnsOf, handoffMinUserTurnsOf, expectedStopKindOf,
   AUTO_HANDOFF_PREFIX, AUTO_CONTINUE_PREFIX, HANDOFF_RESUME_PROMPT, TARGET_WINDOW, TARGET_MAX_CALLS,
-  MIN_ROUND_LIMIT, MAX_ROUND_LIMIT,
+  MIN_ROUND_LIMIT, MAX_ROUND_LIMIT, DEFAULT_TARGET_ASSISTANT_ROUNDS, DEFAULT_TARGET_USER_TURNS,
 } from '../extension.mjs';
 
 const config = { targetModel: 'primary/model', authorizedShortModel: 'backup/model' };
@@ -211,7 +212,7 @@ test('圆桌轮次上限可配 20~90：阈值按比例缩放、非法值回落�
   assert.equal(manifest.config.schema.maxRounds.integer, true);
 });
 
-test('未达目标轮次自动继续：允许收口阶段留在当前会话，且不增加真实主持人交互轮数', () => {
+test('自动继续续推：允许收口阶段留在当前会话，且不增加真实主持人交互轮数', () => {
   const cfg = { ...config, maxRounds: 25 };
   const first = prepareSceneTurn({ text: '整体重构', config: cfg });
   const s1 = first.beforeRequest(next).state;
@@ -224,7 +225,7 @@ test('未达目标轮次自动继续：允许收口阶段留在当前会话，�
   assert.equal(earlyPhase, '收口');
   const earlyState = { ...s2, calls: earlyCalls, maxRounds: 25, phase: earlyPhase };
   const continued = prepareSceneTurn({
-    text: `${AUTO_CONTINUE_PREFIX}当前轮次 21/25，尚未达到本场目标轮次；请留在当前会话继续推进未完成任务。`,
+    text: `${AUTO_CONTINUE_PREFIX}当前助手回复 8/15，尚未达到本场最小助手回复轮次；请留在当前会话继续推进未完成任务。`,
     config: cfg,
     previous: earlyState,
   });
@@ -257,10 +258,21 @@ test('圆桌多场自动接棒：强制校验 userTurns >= 2、递增场次 roun
     /不足 2 轮/,
   );
 
-  // 第 2 轮完成后允许自动开启第 2 场，并累计 autoHandoffCount 与 roundNumber
+  // 第 2 轮完成后，还需助手回复达到最小轮次（默认 15）才允许自动开启第 2 场
   const t2 = start('继续实现', s1);
-  const s2 = t2.beforeRequest(next).state;
+  let s2 = t2.beforeRequest(next).state;
   assert.equal(s2.userTurns, 2);
+  assert.match(
+    prepareSceneTurn({ text: `${AUTO_HANDOFF_PREFIX}${HANDOFF_RESUME_PROMPT}`, config, source: { sessionId: 'sess-1', state: s2 } }).deny,
+    /助手回复不足 15 轮/,
+  );
+  for (let i = 0; i < 15; i++) {
+    s2 = t2.beforeRequest(next).state;
+    s2 = t2.afterAssistant({}).state;
+  }
+  assert.equal(s2.assistants, 15);
+  assert.equal(s2.calls, 17);
+  assert.ok(s2.calls < s2.maxRounds, '尚未接近最大允许轮次也应允许自动交接，maxRounds 不是必须跑满的目标');
 
   const auto1 = prepareSceneTurn({
     text: `${AUTO_HANDOFF_PREFIX}${HANDOFF_RESUME_PROMPT}`,
@@ -273,13 +285,23 @@ test('圆桌多场自动接棒：强制校验 userTurns >= 2、递增场次 roun
   assert.equal(a1s1.roundNumber, 2);
   assert.equal(a1s1.sourceSessionId, 'sess-1');
 
-  const a1s2 = start('继续', a1s1, { maxAutoHandoffs: 2 }).beforeRequest(next).state;
+  const t3 = start('继续', a1s1, { maxAutoHandoffs: 2 });
+  let a1s2 = t3.beforeRequest(next).state;
+  for (let i = 0; i < 15; i++) {
+    a1s2 = t3.beforeRequest(next).state;
+    a1s2 = t3.afterAssistant({}).state;
+  }
   const auto2 = prepareSceneTurn({
     text: `${AUTO_HANDOFF_PREFIX}${HANDOFF_RESUME_PROMPT}`,
     config: { ...config, maxAutoHandoffs: 2 },
     source: { sessionId: 'sess-2', state: a1s2 },
   });
-  const a2s2 = start('继续', auto2.beforeRequest(next).state, { maxAutoHandoffs: 2 }).beforeRequest(next).state;
+  const t4 = start('继续', auto2.beforeRequest(next).state, { maxAutoHandoffs: 2 });
+  let a2s2 = t4.beforeRequest(next).state;
+  for (let i = 0; i < 15; i++) {
+    a2s2 = t4.beforeRequest(next).state;
+    a2s2 = t4.afterAssistant({}).state;
+  }
   assert.equal(a2s2.autoHandoffCount, 2);
   assert.equal(a2s2.roundNumber, 3);
 
@@ -382,4 +404,102 @@ test('目标模型与备用模型按各自配置独立透传思考强度，留�
     start('【本次目标】按钮变蓝', undefined, { targetThinkingLevel: 'bad value' }).deny,
     '配置的思考强度无效，请清空或从模型支持的档位中选择。',
   );
+});
+
+
+test('最小助手/交互线可配 1..90/1..10：缺省与非法值回落默认 15/2，写入状态并驱动提示', () => {
+  assert.equal(DEFAULT_TARGET_ASSISTANT_ROUNDS, 15);
+  assert.equal(DEFAULT_TARGET_USER_TURNS, 2);
+  assert.equal(targetAssistantRoundsOf({}), 15);
+  assert.equal(targetAssistantRoundsOf({ targetAssistantRounds: 18 }), 18);
+  assert.equal(targetAssistantRoundsOf({ targetAssistantRounds: 90 }), 90);
+  for (const bad of [0, 91, 1.5, '18', null]) {
+    assert.equal(targetAssistantRoundsOf({ targetAssistantRounds: bad }), 15, `非法助手目标 ${String(bad)} 回落 15`);
+  }
+  assert.equal(targetUserTurnsOf({}), 2);
+  assert.equal(targetUserTurnsOf({ targetUserTurns: 1 }), 1);
+  assert.equal(targetUserTurnsOf({ targetUserTurns: 5 }), 5);
+  for (const bad of [0, 11, 2.5, '3', null]) {
+    assert.equal(targetUserTurnsOf({ targetUserTurns: bad }), 2, `非法交互目标 ${String(bad)} 回落 2`);
+  }
+  assert.equal(handoffMinUserTurnsOf({ targetUserTurns: 1 }), 1);
+  assert.equal(handoffMinUserTurnsOf({ targetUserTurns: 5 }), 5);
+  assert.equal(handoffMinUserTurnsOf({}), 2);
+
+  const cfg = { ...config, targetAssistantRounds: 20, targetUserTurns: 3 };
+  const plan = prepareSceneTurn({ text: '整体重构', config: cfg });
+  assert.match(plan.systemPrompt, /至少完成 3 次真实主持人交互、20 条助手回复/);
+  const s1 = plan.beforeRequest(next).state;
+  assert.equal(s1.targetAssistantRounds, 20);
+  assert.equal(s1.targetUserTurns, 3);
+  // 未达 3 次交互前，收口阶段仍放行主持人新输入（不锁死）
+  const s2 = start('继续实现', s1, { targetAssistantRounds: 20, targetUserTurns: 3 }).beforeRequest(next).state;
+  assert.equal(s2.userTurns, 2);
+  assert.equal(s2.targetAssistantRounds, 20);
+  assert.equal(s2.targetUserTurns, 3);
+  // 旧状态缺字段兼容，下一次发送按新配置落盘
+  const legacyState = { ...s1 };
+  delete legacyState.targetAssistantRounds;
+  delete legacyState.targetUserTurns;
+  const migrated = start('继续实现', legacyState, { targetAssistantRounds: 18, targetUserTurns: 4 });
+  assert.equal(migrated.deny, undefined);
+  assert.equal(migrated.beforeRequest(next).state.targetAssistantRounds, 18);
+  assert.equal(migrated.beforeRequest(next).state.targetUserTurns, 4);
+
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.config.schema.targetAssistantRounds.type, 'number');
+  assert.equal(manifest.config.schema.targetAssistantRounds.default, 15);
+  assert.equal(manifest.config.schema.targetAssistantRounds.min, 1);
+  assert.equal(manifest.config.schema.targetAssistantRounds.max, 90);
+  assert.equal(manifest.config.schema.targetAssistantRounds.integer, true);
+  assert.equal(manifest.config.schema.targetUserTurns.type, 'number');
+  assert.equal(manifest.config.schema.targetUserTurns.default, 2);
+  assert.equal(manifest.config.schema.targetUserTurns.min, 1);
+  assert.equal(manifest.config.schema.targetUserTurns.max, 10);
+  assert.equal(manifest.config.schema.targetUserTurns.integer, true);
+});
+
+test('达到上限轮次或上下文超限按预期终止：expectedStop 标记 halted 且不产生错误路径', () => {
+  assert.equal(expectedStopKindOf('目标模型已到 86 轮/220K 保护线，本次未发送。请按纪要交接至下一场圆桌。'), 'limit');
+  assert.equal(expectedStopKindOf('目标模型已到保护线，请使用本地交接整理。'), 'limit');
+  for (const message of [
+    'context_length_exceeded: input too long',
+    'This model\'s maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.',
+    'prompt is too long: 210000 tokens > 200000 maximum',
+    'The input token count (250000) exceeds the maximum number of tokens allowed (200000)',
+    '上下文长度超出最大限制',
+    '输入超过最大上下文窗口',
+  ]) {
+    assert.equal(expectedStopKindOf(message), 'context', message);
+  }
+  assert.equal(expectedStopKindOf('场景计量保存失败，已停止请求'), null);
+  assert.equal(expectedStopKindOf('Upstream returned 503'), null);
+  assert.equal(expectedStopKindOf('场景仅允许文本，已阻止媒体或附件出站'), null);
+
+  const plan = start('整体重构');
+  for (let i = 1; i <= 86; i++) {
+    const r = plan.beforeRequest(next);
+    assert.equal(r.stop, undefined);
+    plan.afterAssistant({ inputTokens: 1000, outputTokens: 20 });
+  }
+  const blocked = plan.beforeRequest(next);
+  assert.match(blocked.stop, /保护线/);
+  const expectedLimit = plan.expectedStop(blocked.stop);
+  assert.equal(expectedLimit.state.halted, 'limit');
+  assert.equal(expectedLimit.state.phase, '仅本地');
+  assert.equal(phaseOf(expectedLimit.state), '仅本地');
+
+  const plan2 = start('整体重构');
+  const s1 = plan2.beforeRequest(next).state;
+  const expectedContext = plan2.expectedStop('context_length_exceeded');
+  assert.equal(expectedContext.state.halted, 'context');
+  assert.equal(expectedContext.state.phase, '仅本地');
+  assert.equal(phaseOf({ ...expectedContext.state, maxRounds: 86 }), '仅本地');
+  // 预期终止后的旧场次不再接收新请求
+  assert.match(start('继续', expectedContext.state).deny, /保护线/);
+  // 备用模型场次不按目标模型上限/上下文保护分类
+  const shortPlan = start('按钮变蓝');
+  assert.equal(shortPlan.expectedStop('context_length_exceeded'), null);
+  assert.equal(shortPlan.expectedStop(`目标模型已到 86 轮/220K 保护线`), null);
+  assert.equal(start('继续', s1).deny, undefined);
 });

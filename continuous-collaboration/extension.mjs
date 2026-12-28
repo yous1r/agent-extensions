@@ -1,10 +1,17 @@
 /** 无模块级会话状态；每轮先选模型、再写受保护账本、最后由宿主逐个 HTTP 出站校验。 */
 const phases = ['正常', '预警', '收口', '最终交接', '仅本地', '备用模型（不适用目标模型上限）'];
 export const TARGET_WINDOW = 220000;
-/** 默认单场轮次上限；兼容旧状态与旧调用方，实际生效值来自插件配置 maxRounds。 */
+/** 默认单场最大允许轮次；兼容旧状态与旧调用方，实际生效值来自插件配置 maxRounds。 */
 export const TARGET_MAX_CALLS = 86;
 export const MIN_ROUND_LIMIT = 20;
 export const MAX_ROUND_LIMIT = 90;
+/** 最低合格线默认值（厂商判卷规则：至少 2 次真实用户提问、15 轮助手回复）。 */
+export const DEFAULT_TARGET_ASSISTANT_ROUNDS = 15;
+export const MIN_TARGET_ASSISTANT_ROUNDS = 1;
+export const MAX_TARGET_ASSISTANT_ROUNDS = 90;
+export const DEFAULT_TARGET_USER_TURNS = 2;
+export const MIN_TARGET_USER_TURNS = 1;
+export const MAX_TARGET_USER_TURNS = 10;
 // 严格控制在 220K 上下文与配置的轮次上限（20..90，默认 86）内：轮次水位按默认 86 等比缩放，
 // 默认对应 60/70% 预警、72/80% 收口、80/90% 最终交接、86/95% 仅本地硬停。
 // 第 1 轮通过渐进式软引导让模型优雅产出阶段汇报（绝不在工具中途硬抛错掐断正文）。
@@ -31,6 +38,41 @@ export function maxRoundsOf(source) {
   return validNumber(raw) && raw >= MIN_ROUND_LIMIT && raw <= MAX_ROUND_LIMIT ? raw : TARGET_MAX_CALLS;
 }
 
+/** 最小助手回复轮次（最低合格/交接线）；缺省或非法值回退默认 15（1..90）。 */
+export function targetAssistantRoundsOf(source) {
+  const raw = typeof source === 'number' ? source : source?.targetAssistantRounds;
+  if (raw === undefined) return DEFAULT_TARGET_ASSISTANT_ROUNDS;
+  return validNumber(raw) && raw >= MIN_TARGET_ASSISTANT_ROUNDS && raw <= MAX_TARGET_ASSISTANT_ROUNDS
+    ? raw : DEFAULT_TARGET_ASSISTANT_ROUNDS;
+}
+
+/** 最小用户交互轮次（最低合格/交接线）；缺省或非法值回退默认 2（1..10）。 */
+export function targetUserTurnsOf(source) {
+  const raw = typeof source === 'number' ? source : source?.targetUserTurns;
+  if (raw === undefined) return DEFAULT_TARGET_USER_TURNS;
+  return validNumber(raw) && raw >= MIN_TARGET_USER_TURNS && raw <= MAX_TARGET_USER_TURNS
+    ? raw : DEFAULT_TARGET_USER_TURNS;
+}
+
+/** 交接所需的最小真实交互轮数：直接采用配置的最小交互目标（默认 2）。 */
+export function handoffMinUserTurnsOf(source) {
+  return targetUserTurnsOf(source);
+}
+
+const CONTEXT_OVERFLOW_PATTERN = /context[_ -]?length|maximum context length|context window (?:exceeded|overflow|is too|limit)|exceeds? (?:the )?(?:maximum )?(?:context|input)|exceeded? (?:the )?(?:model'?s? )?(?:token|context)|input tokens? (?:count )?(?:exceeds?|too many)|input token count|prompt is too long|input is too long|too many tokens|token limit|上下文(?:长度|窗口)?(?:超限|超出|超过|过长|不足)|超出.{0,12}上下文|超过.{0,12}(?:上下文|最大).{0,8}(?:长度|限制|窗口)/iu;
+
+/**
+ * 识别场景预期终止（非错误）：轮次/上下文保护线或供应商上下文超限。
+ * 命中时不进错误队列，由宿主按非错误 limit 收尾并交给插件自动交接/未合格判定。
+ */
+export function expectedStopKindOf(message) {
+  const text = typeof message === 'string' ? message : '';
+  if (text === '') return null;
+  if (/目标模型已到\s*(?:\d+\s*轮\/220K\s*)?保护线/u.test(text)) return 'limit';
+  if (CONTEXT_OVERFLOW_PATTERN.test(text)) return 'context';
+  return null;
+}
+
 /** 将默认 86 轮的阶段阈值按配置上限等比缩放，默认值保持原有 60/72/80/86 水位。 */
 export function roundThresholdsOf(maxRounds) {
   const limit = maxRoundsOf(maxRounds);
@@ -48,18 +90,20 @@ function turn1SuggestedCalls(limit) {
   return [min, max];
 }
 
-/** 按配置的轮次上限生成每轮交接规范，避免硬编码 72~80/86 误导较小上限场次。 */
-function roundtableHandoffGuide(maxRounds) {
+/** 按配置的最大轮次上限与最低合格线生成每轮交接规范，避免硬编码 72~80/86 误导较小上限场次。 */
+function roundtableHandoffGuide(maxRounds, targetAssistantRounds, targetUserTurns) {
   const limit = maxRoundsOf(maxRounds);
+  const targetAssistants = targetAssistantRoundsOf(targetAssistantRounds);
+  const targetUsers = targetUserTurnsOf(targetUserTurns);
   const thresholds = roundThresholdsOf(limit);
   const collect = thresholds[1][0];
   const final = thresholds[2][0];
   const [firstMin, firstMax] = turn1SuggestedCalls(limit);
   return [
     `## 圆桌会议议事节奏与 ${collect}~${final} 轮自动交接规范（必须严格执行）`,
-    `1. 圆桌议事闭环：用户担任主持人，每场圆桌严格控制在 220K 上下文与本场轮次上限 ${limit} 轮调用以内，且至少完成 2 次真实主持人交互。`,
-    `   - 第 1 轮（提案与首阶段）：收到议题或接棒纪要后，先完成必要的代码调研、问题定位、方案提案或首阶段改动（建议控制在第 1 轮约 ${firstMin}~${firstMax} 次调用内），随后主动停止继续调用工具，向主持人输出清晰的阶段结论与下一步建议，并在末尾附一行「建议发送：…」的具体确认/补充短句，供主持人本人确认后发送（不得代为发送或伪造互动）；请主持人拍板或补充后进入第 2 轮。`,
-    '   - 第 2 轮起（实施与验证）：按主持人确认的方案推进实施与回归测试；若任务已完整验收闭环，直接交付结论结束（不写交接单）；若未完成且触及交接阈值，按下方规范落盘纪要交由下一场继续。不得伪造互动、空转拖长或调用 /compact；未达到本场轮次上限前不得正式交接，若提前落盘 HANDOFF.md 需留在当前会话继续推进直至上限。',
+    `1. 圆桌议事闭环：用户担任主持人，每场圆桌严格控制在 220K 上下文与本场最大允许轮次 ${limit} 轮调用以内；最低合格线为至少完成 ${targetUsers} 次真实主持人交互、${targetAssistants} 条助手回复（达到最低线后即可按纪要交接，不必跑满最大轮次；普通需求完成即交付，不得为凑数追加请求或伪造互动）。`,
+    `   - 第 1 轮（提案与首阶段）：收到议题或接棒纪要后，先完成必要的代码调研、问题定位、方案提案或首阶段改动（建议控制在第 1 轮约 ${firstMin}~${firstMax} 次调用内），随后主动停止继续调用工具，向主持人输出清晰的阶段结论与下一步建议，并在末尾附一行「建议发送：…」的具体确认/补充短句，供主持人本人确认后发送（不得代为发送或伪造互动）；请主持人拍板或补充后进入后续轮次。`,
+    `   - 第 2 轮起（实施与验证）：按主持人确认的方案推进实施与回归测试；若任务已完整验收闭环，直接交付结论结束（不写交接单）；若未完成且触及收口阈值，按下方规范落盘纪要交由下一场继续。不得伪造互动、空转拖长或调用 /compact；达到最低助手回复轮次与主持人交互次数后即可按纪要交接，单场轮次上限仅作最大允许调用保护，若提前落盘 HANDOFF.md 需先补足最低合格线，否则留在当前会话继续推进。`,
     '2. 触发交接条件（满足任意一条即刻进入交接流程）：',
     `   - 当前场次累计助手/工具调用已达到 ${collect}~${final} 轮（绝不超过 ${limit} 轮硬上限）；`,
     '   - 当前场次输入上下文接近 176K~200K tokens（220K 窗口的 80%~90%，或读入大量长日志/大文件）；',
@@ -85,9 +129,10 @@ function roundtableHandoffGuide(maxRounds) {
 
 /** 配置轮次上限（20..90，默认 86）/ 220K 水位属于目标模型圆桌场次保护，不套用备用 Provider。 */
 export function phaseOf(state) {
-  const { calls, used, window, route = 'target' } = state ?? {};
+  const { calls, used, window, route = 'target', halted } = state ?? {};
   if (route === 'short') return phases[5];
   if (route !== 'target') return '';
+  if (halted === 'limit' || halted === 'context') return phases[4];
   const thresholds = roundThresholdsOf(maxRoundsOf(state));
   const stage = thresholds.filter(([call, percent]) => calls >= call || used * 100 >= window * percent).length;
   return phases[stage];
@@ -117,12 +162,14 @@ function validState(state) {
   const optionalNumbers = [
     state?.userTurns, state?.autoHandoffCount, state?.maxAutoHandoffs, state?.roundNumber,
     state?.handoffCount, state?.maxHandoffs, state?.maxRounds, state?.lastRawEstimated, state?.calibPermille,
+    state?.targetAssistantRounds, state?.targetUserTurns,
   ].every(v => v === undefined || validNumber(v));
   const optionalBool = state?.autoHandoff === undefined || typeof state.autoHandoff === 'boolean';
+  const optionalHalted = state?.halted === undefined || state.halted === 'limit' || state.halted === 'context';
   return state?.version === 1 && reference(state.model) && ['target', 'short'].includes(state.route) &&
     [state.calls, state.assistants, state.window, state.used].every(validNumber) && state.window > 0 &&
     state.assistants <= state.calls && phaseValid && ['estimated', 'measured'].includes(state.source) &&
-    optionalNumbers && optionalBool;
+    optionalNumbers && optionalBool && optionalHalted;
 }
 
 function maxAutoHandoffsOf(config) {
@@ -150,6 +197,8 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
   const maxAutoHandoffs = maxAutoHandoffsOf(config);
   const maxHandoffs = maxHandoffsOf(config);
   const maxRounds = maxRoundsOf(config);
+  const targetAssistantRounds = targetAssistantRoundsOf(config);
+  const targetUserTurns = targetUserTurnsOf(config);
   const previousPhase = previous ? phaseOf({ ...previous, maxRounds }) : undefined;
   const trimmedText = text.trimStart();
   const isAutoHandoff = !!source && trimmedText.startsWith(AUTO_HANDOFF_PREFIX);
@@ -173,15 +222,21 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
     return { deny: `已达到单链最大交接次数（${maxHandoffs} 次），请提高配置或新建独立任务链。` };
   }
 
-  // 自动接棒强校验：源场次必须已完成 ≥2 轮主持人交互，且未超出连续自动接棒上限。
+  // 自动接棒强校验：源场次必须达到交接最低主持人交互轮数，且未超出连续自动接棒上限。
   let nextAutoHandoffCount = previous?.autoHandoffCount ?? 0;
   const roundNumber = previous?.roundNumber ?? (source ? (source.state.roundNumber ?? 1) + 1 : 1);
   const handoffCount = previous ? previousHandoffCount : source ? sourceHandoffCount + 1 : 0;
   if (source) {
     if (isAutoHandoff) {
       const sourceUserTurns = source.state.userTurns ?? (source.state.calls > 0 ? 1 : 0);
-      if (source.state.route === 'target' && sourceUserTurns < 2) {
-        return { deny: '当前场次主持人交互不足 2 轮，禁止自动开启下一场，请先在本场完成第 2 轮确认。' };
+      const minSourceUserTurns = handoffMinUserTurnsOf(source.state);
+      if (source.state.route === 'target' && sourceUserTurns < minSourceUserTurns) {
+        return { deny: `当前场次主持人交互不足 ${minSourceUserTurns} 轮，禁止自动开启下一场，请先在本场完成第 ${minSourceUserTurns} 轮确认。` };
+      }
+      const sourceAssistants = validNumber(source.state.assistants) ? source.state.assistants : 0;
+      const minSourceAssistants = targetAssistantRoundsOf(source.state);
+      if (source.state.route === 'target' && sourceAssistants < minSourceAssistants) {
+        return { deny: `当前场次助手回复不足 ${minSourceAssistants} 轮，禁止自动开启下一场，请先在本场完成至少 ${minSourceAssistants} 轮助手回复。` };
       }
       const nextCount = (source.state.autoHandoffCount ?? 0) + 1;
       if (!autoHandoffEnabled || nextCount > maxAutoHandoffs) {
@@ -214,15 +269,16 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
     return { deny: '目标模型已到保护线，请使用本地交接整理。' };
   }
   const prevUserTurns = previous ? (previous.userTurns ?? (previous.calls > 0 ? 1 : 0)) : 0;
-  // 若本场仍不足 2 轮主持人交互，即使进入收口也放行第 2 轮输入，避免锁死为单轮会话。
-  if (previous?.route === 'target' && prevUserTurns >= 2 && !decision && ['收口', '最终交接'].includes(previousPhase) &&
+  // 若本场仍不足目标交互轮次，即使进入收口也放行后续主持人输入，避免锁死为不足交互的场次。
+  if (previous?.route === 'target' && prevUserTurns >= targetUserTurns && !decision && ['收口', '最终交接'].includes(previousPhase) &&
       !/^(?:【收尾】|【自动继续】|继续验证|收尾|总结|交接|整理交接|完成验证)/u.test(trimmedText)) {
     return { deny: '本场圆桌已进入收口，只接受验证或交接纪要。新议题请确认后开启下一场。' };
   }
 
   const userTurns = prevUserTurns + (isAutoContinue ? 0 : 1);
   let state = previous
-    ? { ...previous, userTurns, roundNumber, handoffCount, autoHandoff: autoHandoffEnabled, maxAutoHandoffs, maxHandoffs, maxRounds, phase: previousPhase }
+    ? { ...previous, userTurns, roundNumber, handoffCount, autoHandoff: autoHandoffEnabled, maxAutoHandoffs, maxHandoffs, maxRounds,
+      targetAssistantRounds, targetUserTurns, phase: previousPhase }
     : {
         version: 1, route, model, calls: 0, assistants: 0, userTurns, roundNumber,
         autoHandoffCount: nextAutoHandoffCount,
@@ -231,6 +287,8 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
         handoffCount,
         maxHandoffs,
         maxRounds,
+        targetAssistantRounds,
+        targetUserTurns,
         ...(source ? { sourceSessionId: source.sessionId } : {}),
         window: route === 'target' ? TARGET_WINDOW : 1,
         used: 0,
@@ -249,7 +307,7 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
     effort: selectedThinking === undefined ? null : undefined,
     manualControl: route === 'target',
     systemPrompt: route === 'target'
-      ? `圆桌会议（持续协作）：仅用文本和获准的工作区工具。\n${roundtableHandoffGuide(maxRounds)}`
+      ? `圆桌会议（持续协作）：仅用文本和获准的工作区工具。\n${roundtableHandoffGuide(maxRounds, targetAssistantRounds, targetUserTurns)}`
       : '圆桌会议（持续协作短需求）：仅用文本和获准的工作区工具。直接完成当前小需求并说明实际验证结果；不要追加无关需求或伪造用户交互。备用 Provider 依照其自身调用与上下文策略。',
     hint() {
       const limit = maxRoundsOf(state);
@@ -259,7 +317,9 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
       if (state.route === 'short') {
         return `【备用模型】${state.model}；目标模型 ${limit} 轮/220K 上限不适用。`;
       }
-      const turn1Wrap = state.userTurns < 2 &&
+      const targetUsers = targetUserTurnsOf(state);
+      const confirmRound = targetUsers === 2 ? '第 2 轮' : `第 ${targetUsers} 轮`;
+      const turn1Wrap = state.userTurns < targetUsers &&
         (state.calls >= turn1WrapCallsOf(limit) || state.used * 100 >= state.window * TURN1_WRAP_PERCENT);
       let instruction = '';
       if (state.phase === '最终交接' || state.phase === '仅本地') {
@@ -267,11 +327,11 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
       } else if (state.phase === '收口') {
         instruction = `已达 ${collect}~${final} 轮或 176K~200K 上下文阈值：请立刻安全收尾、写入项目根目录 HANDOFF.md 纪要（零敏感信息），不扩大范围，输出下一场圆桌接棒提示。`;
       } else if (turn1Wrap) {
-        instruction = '【请立刻阶段收口】本场仍是第 1 轮（每场须 ≥2 次主持人交互）：请停止继续发起新工具调用，立即基于现有发现整理清晰结论与方案选项回复主持人，并附「建议发送：…」具体短句供主持人确认后发送，等待主持人第 2 轮拍板后再继续执行。';
+        instruction = `【请立刻阶段收口】本场仍是第 ${state.userTurns} 轮（每场须 ≥${targetUsers} 次主持人交互）：请停止继续发起新工具调用，立即基于现有发现整理清晰结论与方案选项回复主持人，并附「建议发送：…」具体短句供主持人确认后发送，等待主持人${confirmRound}拍板后再继续执行。`;
       } else if (state.phase === '预警') {
         instruction = `优先关键路径，准备在 ${collect}~${final} 轮或 176K~200K tokens 时按 HANDOFF.md 纪要规范收口交接。`;
-      } else if (state.userTurns < 2) {
-        instruction = '本场第 1 轮（每场须 ≥2 次主持人交互）：完成必要调研/方案或首阶段后请主动停止调工具，输出阶段汇报请主持人确认后进入第 2 轮。';
+      } else if (state.userTurns < targetUsers) {
+        instruction = `本场第 ${state.userTurns} 轮（每场须 ≥${targetUsers} 次主持人交互）：完成必要调研/方案或首阶段后请主动停止调工具，输出阶段汇报请主持人确认后进入${confirmRound}。`;
       }
       // 同阶段内提示必须稳定：不要拼入 calls 等每请求递增的计数，否则宿主每请求
       // 注入最后一条 user 消息会打断上游 Prefix Cache，命中率会随工具循环持续下滑。
@@ -289,6 +349,12 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
       }
       // 备用模型只记本会话请求，不套用目标模型的轮次上限与 220K 上限。
       return update({ ...next, calls: state.calls + 1 });
+    },
+    expectedStop(message) {
+      if (route !== 'target') return null;
+      const kind = expectedStopKindOf(message);
+      if (!kind) return null;
+      return update({ halted: kind });
     },
     afterAssistant({ inputTokens, outputTokens }) {
       const measured = validNumber(inputTokens) && inputTokens > 0 && validNumber(outputTokens);

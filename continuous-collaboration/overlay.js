@@ -32,11 +32,52 @@ const MAX_HANDOFFS_LIMIT = 100;
 const DEFAULT_ROUND_LIMIT = 86;
 const MIN_ROUND_LIMIT = 20;
 const MAX_ROUND_LIMIT = 90;
+const DEFAULT_TARGET_ASSISTANT_ROUNDS = 15;
+const MIN_TARGET_ASSISTANT_ROUNDS = 1;
+const MAX_TARGET_ASSISTANT_ROUNDS = 90;
+const DEFAULT_TARGET_USER_TURNS = 2;
+const MIN_TARGET_USER_TURNS = 1;
+const MAX_TARGET_USER_TURNS = 10;
 
-/** 单场轮次上限；缺省或非法值回退默认 86（有效范围 20..90）。 */
+/** 单场最大允许轮次；缺省或非法值回退默认 86（有效范围 20..90）。 */
 export function maxRoundsOf(state) {
   const raw = state?.maxRounds;
   return Number.isSafeInteger(raw) && raw >= MIN_ROUND_LIMIT && raw <= MAX_ROUND_LIMIT ? raw : DEFAULT_ROUND_LIMIT;
+}
+
+/** 最小助手回复轮次（最低合格/交接线）；缺省或非法值回退默认 15（1..90）。 */
+export function targetAssistantRoundsOf(state) {
+  const raw = state?.targetAssistantRounds;
+  return Number.isSafeInteger(raw) && raw >= MIN_TARGET_ASSISTANT_ROUNDS && raw <= MAX_TARGET_ASSISTANT_ROUNDS
+    ? raw : DEFAULT_TARGET_ASSISTANT_ROUNDS;
+}
+
+/** 最小用户交互轮次（最低合格/交接线）；缺省或非法值回退默认 2（1..10）。 */
+export function targetUserTurnsOf(state) {
+  const raw = state?.targetUserTurns;
+  return Number.isSafeInteger(raw) && raw >= MIN_TARGET_USER_TURNS && raw <= MAX_TARGET_USER_TURNS
+    ? raw : DEFAULT_TARGET_USER_TURNS;
+}
+
+/** 交接所需的最小真实交互轮数：直接采用配置的最小交互目标（默认 2）。 */
+export function handoffMinUserTurnsOf(state) {
+  return targetUserTurnsOf(state);
+}
+
+/** 目标模型场次的合格判定：助手回复轮次与主持人交互轮次均须达到配置的最小值。 */
+export function qualificationOf(state) {
+  if (!state || state.route !== 'target') return null;
+  const assistants = Number.isSafeInteger(state.assistants) ? state.assistants : 0;
+  const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (state.calls > 0 ? 1 : 0);
+  const targetAssistants = targetAssistantRoundsOf(state);
+  const targetUserTurns = targetUserTurnsOf(state);
+  return {
+    qualified: assistants >= targetAssistants && userTurns >= targetUserTurns,
+    assistants,
+    userTurns,
+    targetAssistants,
+    targetUserTurns,
+  };
 }
 
 /** 单链累计交接次数；旧状态无该字段时按轮次号回退估算（第 N 场已交接 N-1 次）。 */
@@ -146,25 +187,27 @@ export function shouldAutoHandoff({ state, rows, seenBusy, alreadySubmitted, cha
   }
   const readyDoc = detectHandoffReady(rows);
   const calls = Number.isSafeInteger(state.calls) ? state.calls : 0;
-  const targetRounds = maxRoundsOf(state);
-  const hitLimit = state.phase === '仅本地' || calls >= targetRounds;
+  const maxRounds = maxRoundsOf(state);
+  const hitLimit = state.phase === '仅本地' || calls >= maxRounds;
   const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (calls > 0 ? 1 : 0);
+  const minUserTurns = handoffMinUserTurnsOf(state);
+  if (userTurns < minUserTurns) {
+    return { trigger: false, reason: `用户交互不足 ${minUserTurns} 轮，请先在当前会话完成第 ${minUserTurns} 轮交互后再交接` };
+  }
   if (!hitLimit) {
     if (!readyDoc) return { trigger: false };
-    if (userTurns < 2) {
-      return { trigger: false, reason: '用户交互不足 2 轮，请先在当前会话回复第 2 轮后再交接' };
+    const assistants = Number.isSafeInteger(state.assistants) ? state.assistants : 0;
+    const minAssistantRounds = targetAssistantRoundsOf(state);
+    if (assistants < minAssistantRounds) {
+      return {
+        trigger: false,
+        continueCurrent: true,
+        assistants,
+        minAssistantRounds,
+        reason: `尚未达到本场最小助手回复轮次（${assistants}/${minAssistantRounds}），暂不交接，继续当前会话一轮`,
+      };
     }
-    // 提前落盘 HANDOFF.md 不直接换场：先校验目标轮次，未达到则在当前会话继续一轮。
-    return {
-      trigger: false,
-      continueCurrent: true,
-      calls,
-      targetRounds,
-      reason: `尚未达到本场目标轮次（${calls}/${targetRounds}），暂不交接，继续当前会话一轮`,
-    };
-  }
-  if (userTurns < 2) {
-    return { trigger: false, reason: '用户交互不足 2 轮，请先在当前会话回复第 2 轮后再交接' };
+    // 最小助手回复与最小用户交互均满足：随时可按 HANDOFF.md 交接，无需等待单场最大允许轮次。
   }
   const count = Number.isSafeInteger(state.autoHandoffCount) ? state.autoHandoffCount : 0;
   const limit = Number.isSafeInteger(state.maxAutoHandoffs) ? state.maxAutoHandoffs : 5;
@@ -226,11 +269,11 @@ export function quickHandoffText(scope, groups, rows, todos, handoffReady = fals
   return parts.join('\n\n');
 }
 
-/** 构造未达目标轮次时的当前会话自动续推消息（不算一次真实主持人交互）。 */
+/** 构造未达到最小助手回复轮次时的当前会话自动续推消息（不算一次真实主持人交互）。 */
 export function autoContinueText(state) {
-  const calls = Number.isSafeInteger(state?.calls) ? state.calls : 0;
-  const target = maxRoundsOf(state);
-  return `${AUTO_CONTINUE_PREFIX}当前轮次 ${calls}/${target}，尚未达到本场目标轮次；请留在当前会话继续推进未完成任务，不要提前交接或重复写入 HANDOFF.md，直到达到目标轮次上限后再按纪要交接。`;
+  const assistants = Number.isSafeInteger(state?.assistants) ? state.assistants : 0;
+  const minAssistantRounds = targetAssistantRoundsOf(state);
+  return `${AUTO_CONTINUE_PREFIX}当前助手回复 ${assistants}/${minAssistantRounds}，尚未达到本场最小助手回复轮次；请留在当前会话继续推进未完成任务，不要提前交接或重复写入 HANDOFF.md，达到最小轮次并满足最小用户交互后再按纪要交接。`;
 }
 
 /** 构造自动交接首条消息：优先按 HANDOFF.md 接棒，95% 突发撞线时附纯本地结构化进度兜底。 */
@@ -355,7 +398,7 @@ export default function Collaboration(props) {
     };
     let timer;
     const cleanup = () => { controller.abort(); clearTimeout(timer); };
-    const info = '圆桌会议 · 仅文本。每场控制在 220K 上下文与配置的轮次上限（20~90）内，至少 2 次主持人真实交互；支持一键交接、保护线自动交接与一键终止自动交接链。';
+    const info = '圆桌会议 · 仅文本。每场控制在 220K 上下文与配置的最大允许轮次（20~90）内；达到最小助手回复轮次与最小用户交互次数即可按纪要交接，不必等到最大轮次；支持一键交接、保护线自动交接与一键终止自动交接链。';
     content.replaceChildren(hint(info));
     if (!scope) {
       setSummary('圆桌会议 · 首次短需求需授权备用模型');
@@ -421,8 +464,14 @@ export default function Collaboration(props) {
         notice.textContent = `已达到单链最大交接次数（${maxHandoffsOf(state)} 次），请提高插件配置或新建独立任务链。`; return;
       }
       const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (state.calls > 0 ? 1 : 0);
-      if (userTurns < 2) {
-        notice.textContent = '本场主持人交互不足 2 轮，请先完成第 2 轮真实交互后再一键交接。'; return;
+      const minUserTurns = handoffMinUserTurnsOf(state);
+      if (userTurns < minUserTurns) {
+        notice.textContent = `本场主持人交互不足 ${minUserTurns} 轮，请先完成第 ${minUserTurns} 轮真实交互后再一键交接。`; return;
+      }
+      const assistants = Number.isSafeInteger(state.assistants) ? state.assistants : 0;
+      const minAssistantRounds = targetAssistantRoundsOf(state);
+      if (assistants < minAssistantRounds) {
+        notice.textContent = `本场助手回复不足 ${minAssistantRounds} 轮，请先完成至少 ${minAssistantRounds} 轮助手回复后再一键交接。`; return;
       }
       const quickKey = `${key}:quick-handoff`;
       if (stored(quickKey, 'ready') !== 'ready') {
@@ -536,17 +585,17 @@ export default function Collaboration(props) {
       });
       if (decision.continueCurrent) {
         if (typeof props.continueCurrent !== 'function') {
-          if (current()) notice.textContent = decision.reason || '尚未达到目标轮次，请继续当前会话一轮后再交接。';
+          if (current()) notice.textContent = decision.reason || '尚未达到最小助手回复轮次，请继续当前会话一轮后再交接。';
           return false;
         }
         const continueKey = `${key}:auto-continue`;
-        const token = `${decision.calls}:${decision.targetRounds}`;
+        const token = `${decision.assistants}:${decision.minAssistantRounds}`;
         if (stored(continueKey, '') === token) return false;
         locked = true;
         seenBusyKeys.delete(sKey);
         sessionStorage.setItem(continueKey, JSON.stringify(token));
         try {
-          if (current()) notice.textContent = decision.reason || '尚未达到目标轮次，正在继续当前会话一轮…';
+          if (current()) notice.textContent = decision.reason || '尚未达到最小助手回复轮次，正在继续当前会话一轮…';
           const status = await props.continueCurrent(scope, autoContinueText(state));
           if (status === 'rejected') {
             sessionStorage.removeItem(continueKey);
@@ -557,7 +606,7 @@ export default function Collaboration(props) {
             if (current()) notice.textContent = '自动继续结果未知，请先核对当前会话，未自动重试。';
             return false;
           }
-          if (current()) notice.textContent = '未达到目标轮次，已自动继续当前会话一轮；达到目标轮次后再交接。';
+          if (current()) notice.textContent = '未达到最小助手回复轮次，已自动继续当前会话一轮；达到最小轮次与最小交互次数后再交接。';
           return true;
         } catch {
           sessionStorage.removeItem(continueKey);
@@ -612,9 +661,10 @@ export default function Collaboration(props) {
         latestState = state;
         const source = state.source === 'measured' ? '实测' : '估算';
         const userTurns = Number.isSafeInteger(state.userTurns) ? state.userTurns : (state.calls > 0 ? 1 : 0);
+        const assistants = Number.isSafeInteger(state.assistants) ? state.assistants : 0;
         const roundNo = Number.isSafeInteger(state.roundNumber) && state.roundNumber > 0 ? state.roundNumber : 1;
         const roundTag = state.route === 'target' ? `第 ${roundNo} 场 · ` : '';
-        setSummary(`${roundTag}${state.phase} · ${state.model} · 交互 ${userTurns} 轮 · 交接 ${handoffCountOf(state)}/${maxHandoffsOf(state)} · 调用 ${state.calls}/${maxRoundsOf(state)} · 助手 ${state.assistants} · ${source} ${state.used}/${state.window}${chainStopped() ? ' · 自动已终止' : ''}`);
+        setSummary(`${roundTag}${state.phase} · ${state.model} · 交互 ${userTurns}/${targetUserTurnsOf(state)} 轮 · 交接 ${handoffCountOf(state)}/${maxHandoffsOf(state)} · 调用 ${state.calls}/${maxRoundsOf(state)} · 助手 ${assistants}/${targetAssistantRoundsOf(state)} · ${source} ${state.used}/${state.window}${chainStopped() ? ' · 自动已终止' : ''}`);
         if (state.sourceSessionId && view.open) {
           origin.textContent = `接棒自 ${state.sourceSessionId}（第 ${roundNo} 场），原检查点未迁移`;
         }
