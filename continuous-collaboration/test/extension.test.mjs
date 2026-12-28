@@ -503,3 +503,32 @@ test('达到上限轮次或上下文超限按预期终止：expectedStop 标记 
   assert.equal(shortPlan.expectedStop(`目标模型已到 86 轮/220K 保护线`), null);
   assert.equal(start('继续', s1).deny, undefined);
 });
+
+
+test('运行中插话统计：onUserSteer 逐条计入真实用户交互，不重复累加调用/助手计数', () => {
+  const plan = start('整体重构');
+  const s1 = plan.beforeRequest(next).state;
+  assert.equal(s1.userTurns, 1);
+  assert.equal(s1.calls, 1);
+  assert.equal(s1.assistants, 0);
+  const steer1 = plan.onUserSteer({ text: '先核对控制台接入，不要直接走 godot' }).state;
+  assert.equal(steer1.userTurns, 2);
+  assert.equal(steer1.calls, 1, '插话受理本身不虚增模型调用数');
+  assert.equal(steer1.assistants, 0);
+  assert.equal(steer1.phase, phaseOf({ ...steer1, maxRounds: steer1.maxRounds }));
+  const r2 = plan.beforeRequest(next).state;
+  assert.equal(r2.calls, 2, '插话后的下一次模型出站才计调用');
+  assert.equal(r2.userTurns, 2);
+  const a2 = plan.afterAssistant({}).state;
+  assert.equal(a2.assistants, 1);
+  assert.equal(a2.userTurns, 2);
+  // 第二条插话继续逐条 +1，不影响 calls/assistants 既有值
+  const steer2 = plan.onUserSteer({ text: '接口按项目现有风格保持一致' }).state;
+  assert.equal(steer2.userTurns, 3);
+  assert.equal(steer2.calls, 2);
+  assert.equal(steer2.assistants, 1);
+  // 备用模型场次同样统计真实输入
+  const shortPlan = start('按钮变蓝');
+  shortPlan.beforeRequest(next);
+  assert.equal(shortPlan.onUserSteer({ text: '改成红色' }).state.userTurns, 2);
+});

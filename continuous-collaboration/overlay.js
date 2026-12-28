@@ -398,7 +398,7 @@ export default function Collaboration(props) {
     };
     let timer;
     const cleanup = () => { controller.abort(); clearTimeout(timer); };
-    const info = '圆桌会议 · 仅文本。每场控制在 220K 上下文与配置的最大允许轮次（20~90）内；达到最小助手回复轮次与最小用户交互次数即可按纪要交接，不必等到最大轮次；支持一键交接、保护线自动交接与一键终止自动交接链。';
+    const info = '圆桌会议 · 仅文本。每场控制在 220K 上下文与配置的最大允许轮次（20~90）内；达到最小助手回复轮次与最小用户交互次数即可按纪要交接，不必等到最大轮次；支持运行中插话引导方向（实时计入交互轮次）、一键交接、保护线自动交接与一键终止自动交接链。';
     content.replaceChildren(hint(info));
     if (!scope) {
       setSummary('圆桌会议 · 首次短需求需授权备用模型');

@@ -350,6 +350,10 @@ export function prepareSceneTurn({ text, config, previous, resumed, decision, so
       // 备用模型只记本会话请求，不套用目标模型的轮次上限与 220K 上限。
       return update({ ...next, calls: state.calls + 1 });
     },
+    onUserSteer() {
+      // 运行中插话是用户主动追加的真实消息（随后由 Pi 投递或作为未投递插话落盘），逐条计入交互轮次。
+      return update({ userTurns: state.userTurns + 1 });
+    },
     expectedStop(message) {
       if (route !== 'target') return null;
       const kind = expectedStopKindOf(message);
