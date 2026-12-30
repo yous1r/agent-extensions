@@ -4,7 +4,7 @@
  * 组合全局原子组件 `window.workbench.ui.CollapsibleOverlayCard` 与
  * `window.workbench.sessionTodos.createSessionTodos(() => props.sessionId)`：
  * - 悬浮在对话内容主体底部之上、紧贴输入框上方
- * - 支持点击/键盘展开收起，按 sessionId 记住用户的展开偏好
+ * - 默认收起（仅展示汇总标题栏）；点击/键盘展开收起，同页面内按 sessionId 记住手动偏好，刷新页面后重置为收起
  * - 全部完成显示「已完成 N 个任务（共 N 个）」+ 删除线完成态；进行中显示脉冲圆点与当前步骤
  *
  * 注意：这是 Solid 组件（props 不解构），动态节点用 window.workbench.h 构建；
@@ -14,7 +14,7 @@ const { h, solid, registerChatOverlay, ui, sessionTodos } = window.workbench;
 const { createEffect, createSignal } = solid;
 const { CollapsibleOverlayCard } = ui;
 
-/** 按 sessionId 记忆用户的手动展开/收起偏好（切会话返回时保持一致） */
+/** 按 sessionId 记忆用户的手动展开/收起偏好（仅当前页面内有效，刷新页面重新加载模块后清空 → 回到默认收起） */
 const userOpenPreference = new Map();
 const EMPTY_ITEMS = [];
 
@@ -114,16 +114,17 @@ function SessionTodoOverlay(props) {
   const items = () => state()?.items ?? EMPTY_ITEMS;
   const stats = () => summarize(items());
 
+  // 默认收起：未记录手动偏好时只显示汇总标题栏，避免悬浮卡片占用对话区
   const preferredOpen = props.sessionId && userOpenPreference.has(props.sessionId)
     ? userOpenPreference.get(props.sessionId)
-    : true;
+    : false;
   const [open, setOpen] = createSignal(preferredOpen);
 
-  // 切换会话时恢复该会话的展开/收起偏好
+  // 切换会话时恢复该会话的展开/收起偏好（无偏好时保持收起）
   createEffect(
     () => props.sessionId,
     (sessionId) => {
-      setOpen(sessionId && userOpenPreference.has(sessionId) ? userOpenPreference.get(sessionId) : true);
+      setOpen(sessionId && userOpenPreference.has(sessionId) ? userOpenPreference.get(sessionId) : false);
     },
   );
 

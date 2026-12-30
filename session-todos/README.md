@@ -7,7 +7,7 @@
 1. **会话强绑定持久化**：落盘至 `<WB_ROOT>/sessions/<sessionId>/todos.json`（原子写 + 单调递增 `revision`），随会话切换、刷新重连、归档、删除、分支（fork）完整联动。
 2. **工具驱动逐步推进**：向模型注册 `todo_write` 工具，执行单点聚焦约束（同一时刻仅 1 项 `in_progress`）并返回进度回执。
 3. **每轮上下文防失忆锚定**：通过 Pi `context` 钩子动态注入当前待办（≤ 2KB 预算、不写入历史转录、走宿主 PII 脱敏），在 `context-digest` 或 Pi 自动压缩后依然保持目标清晰；全部完成后自动退潮为极简提示。
-4. **对话区悬浮折叠展示**：通过 `contributes.chatOverlays` 挂载到对话内容主体底部之上、输入框上方（插件 API v2 · SolidJS，使用 `window.workbench.h` / `window.workbench.solid`，复用全局 `CollapsibleOverlayCard` 原语），支持展开/收起、完成态删除线与实时同步。
+4. **对话区悬浮折叠展示**：通过 `contributes.chatOverlays` 挂载到对话内容主体底部之上、输入框上方（插件 API v2 · SolidJS，使用 `window.workbench.h` / `window.workbench.solid`，复用全局 `CollapsibleOverlayCard` 原语），默认收起（仅显示汇总标题栏，避免占用对话区），支持点击/键盘展开/收起并记忆会话偏好、完成态删除线与实时同步。
 
 ## 目录结构
 
